@@ -1,0 +1,243 @@
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.database import enable_sqlite_foreign_keys, engine as app_engine
+from app.models.order import Order, OrderItem, OrderStatus
+
+
+def test_sqlite_foreign_keys_enabled_on_test_engine(test_engine: Engine):
+    with test_engine.connect() as conn:
+        result = conn.execute(text("PRAGMA foreign_keys")).scalar()
+        assert result == 1
+
+
+def test_sqlite_foreign_keys_enabled_on_app_engine():
+    # Read-only PRAGMA check on the application engine (no writes to twiggy.db).
+    with app_engine.connect() as conn:
+        result = conn.execute(text("PRAGMA foreign_keys")).scalar()
+        assert result == 1
+
+
+def test_enable_sqlite_foreign_keys_noop_for_non_sqlite():
+    fake_non_sqlite = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    # Should return immediately without attempting to attach SQLite listeners.
+    assert enable_sqlite_foreign_keys(fake_non_sqlite) is None
+
+
+def test_order_with_nonexistent_user_id_rejected(
+    db_session: Session,
+    seeded_catalog: dict,
+):
+    bad_order = Order(
+        user_id=999999,
+        restaurant_id="R_TEST_1",
+        total_price=180,
+        status=OrderStatus.PENDING,
+    )
+    db_session.add(bad_order)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+    assert db_session.query(Order).count() == 0
+
+
+def test_order_with_nonexistent_restaurant_id_rejected(
+    db_session: Session,
+    seeded_catalog: dict,
+    auth_user: dict,
+):
+    bad_order = Order(
+        user_id=auth_user["user_id"],
+        restaurant_id="R_DOES_NOT_EXIST",
+        total_price=180,
+        status=OrderStatus.PENDING,
+    )
+    db_session.add(bad_order)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+    assert db_session.query(Order).count() == 0
+
+
+def test_order_item_with_nonexistent_order_id_rejected(
+    db_session: Session,
+    seeded_catalog: dict,
+):
+    bad_item = OrderItem(
+        order_id=999999,
+        dish_id="D_TEST_1",
+        dish_name="Masala Dosa",
+        unit_price=180,
+        quantity=1,
+        subtotal=180,
+    )
+    db_session.add(bad_item)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+    assert db_session.query(OrderItem).count() == 0
+
+
+def test_order_item_with_nonexistent_dish_id_rejected(
+    db_session: Session,
+    seeded_catalog: dict,
+    auth_user: dict,
+):
+    order = Order(
+        user_id=auth_user["user_id"],
+        restaurant_id="R_TEST_1",
+        total_price=180,
+        status=OrderStatus.PENDING,
+    )
+    db_session.add(order)
+    db_session.flush()
+
+    bad_item = OrderItem(
+        order_id=order.id,
+        dish_id="D_DOES_NOT_EXIST",
+        dish_name="Ghost Dish",
+        unit_price=180,
+        quantity=1,
+        subtotal=180,
+    )
+    db_session.add(bad_item)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+    assert db_session.query(Order).count() == 0
+    assert db_session.query(OrderItem).count() == 0
+
+
+def test_valid_foreign_key_relationships_persist(
+    db_session: Session,
+    seeded_catalog: dict,
+    auth_user: dict,
+):
+    order = Order(
+        user_id=auth_user["user_id"],
+        restaurant_id="R_TEST_1",
+        total_price=360,
+        status=OrderStatus.PENDING,
+        items=[
+            OrderItem(
+                dish_id="D_TEST_1",
+                dish_name="Masala Dosa",
+                unit_price=180,
+                quantity=2,
+                subtotal=360,
+            )
+        ],
+    )
+    db_session.add(order)
+    db_session.commit()
+    db_session.refresh(order)
+
+    assert order.id is not None
+    assert len(order.items) == 1
+    assert order.items[0].order_id == order.id
+    assert order.items[0].dish_id == "D_TEST_1"
+
+
+def test_sqlite_on_delete_cascade_removes_order_items(
+    test_engine: Engine,
+    db_session: Session,
+    seeded_catalog: dict,
+    auth_user: dict,
+):
+    order = Order(
+        user_id=auth_user["user_id"],
+        restaurant_id="R_TEST_1",
+        total_price=270,
+        status=OrderStatus.PENDING,
+        items=[
+            OrderItem(
+                dish_id="D_TEST_1",
+                dish_name="Masala Dosa",
+                unit_price=180,
+                quantity=1,
+                subtotal=180,
+            ),
+            OrderItem(
+                dish_id="D_TEST_2",
+                dish_name="Idli Sambar",
+                unit_price=90,
+                quantity=1,
+                subtotal=90,
+            ),
+        ],
+    )
+    db_session.add(order)
+    db_session.commit()
+    order_id = order.id
+
+    # Bypass ORM cascade with raw SQL to verify SQLite-level ON DELETE CASCADE.
+    with test_engine.begin() as conn:
+        item_count_before = conn.execute(
+            text("SELECT COUNT(*) FROM order_items WHERE order_id = :oid"),
+            {"oid": order_id},
+        ).scalar()
+        assert item_count_before == 2
+
+        conn.execute(
+            text("DELETE FROM orders WHERE id = :oid"),
+            {"oid": order_id},
+        )
+
+        item_count_after = conn.execute(
+            text("SELECT COUNT(*) FROM order_items WHERE order_id = :oid"),
+            {"oid": order_id},
+        ).scalar()
+        assert item_count_after == 0
+
+
+def test_sqlite_blocks_deleting_referenced_dish(
+    test_engine: Engine,
+    db_session: Session,
+    seeded_catalog: dict,
+    auth_user: dict,
+):
+    order = Order(
+        user_id=auth_user["user_id"],
+        restaurant_id="R_TEST_1",
+        total_price=180,
+        status=OrderStatus.PENDING,
+        items=[
+            OrderItem(
+                dish_id="D_TEST_1",
+                dish_name="Masala Dosa",
+                unit_price=180,
+                quantity=1,
+                subtotal=180,
+            )
+        ],
+    )
+    db_session.add(order)
+    db_session.commit()
+
+    # order_items.dish_id has no ON DELETE CASCADE, so deleting the dish must fail.
+    with pytest.raises(IntegrityError):
+        with test_engine.begin() as conn:
+            conn.execute(text("DELETE FROM dishes WHERE id = 'D_TEST_1'"))
+
+    with test_engine.connect() as conn:
+        dish_exists = conn.execute(
+            text("SELECT COUNT(*) FROM dishes WHERE id = 'D_TEST_1'")
+        ).scalar()
+        item_exists = conn.execute(
+            text("SELECT COUNT(*) FROM order_items WHERE dish_id = 'D_TEST_1'")
+        ).scalar()
+        assert dish_exists == 1
+        assert item_exists == 1
