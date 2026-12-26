@@ -1,6 +1,7 @@
 from collections import defaultdict
 
 from fastapi import HTTPException, status
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
@@ -9,6 +10,7 @@ from app.models.dish import Dish
 from app.models.order import Order, OrderItem, OrderStatus
 from app.models.restaurant import Restaurant
 from app.models.user import User
+from app.services.search import evaluate_dish_compatibility
 
 
 # Operational status lifecycle (enforced for all status changes).
@@ -44,9 +46,26 @@ def checkout_cart(
     expected_total: int | None = None,
 ) -> Order:
     """Create an order from the user's cart and clear the cart atomically."""
+    # Re-read the authenticated user's stored profile inside the transaction so
+    # checkout always enforces current dietary and allergen restrictions.
+    user = (
+        db.query(User)
+        .filter(User.id == current_user.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+
     cart_items = (
         db.query(CartItem)
-        .filter(CartItem.user_id == current_user.id)
+        .filter(CartItem.user_id == user.id)
+        .populate_existing()
+        .with_for_update()
         .all()
     )
 
@@ -100,11 +119,13 @@ def checkout_cart(
     dishes = (
         db.query(Dish)
         .filter(Dish.id.in_(quantity_by_dish.keys()))
+        .populate_existing()
         .all()
     )
     dishes_by_id = {dish.id: dish for dish in dishes}
 
     order_items: list[OrderItem] = []
+    incompatible_items: list[dict[str, object]] = []
     total_price = 0
 
     for dish_id, quantity in quantity_by_dish.items():
@@ -124,7 +145,26 @@ def checkout_cart(
                 ),
             )
 
+        compatibility = evaluate_dish_compatibility(dish, user)
+        if not compatibility.is_compatible:
+            incompatible_items.append({
+                "dish_id": dish.id,
+                "dish_name": dish.name,
+                "diet_compatible": compatibility.diet_compatible,
+                "allergen_compatible": compatibility.allergen_compatible,
+                "allergen_metadata_status": compatibility.allergen_metadata_status,
+                "conflicting_allergens": compatibility.conflicting_allergens,
+                "reasons": compatibility.reasons,
+            })
+            continue
+
         unit_price = dish.price
+        if unit_price is None or unit_price < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Dish '{dish_id}' has invalid pricing metadata",
+            )
+
         subtotal = unit_price * quantity
         total_price += subtotal
 
@@ -138,6 +178,18 @@ def checkout_cart(
             )
         )
 
+    if incompatible_items:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "message": (
+                    "Checkout rejected: one or more cart items are incompatible "
+                    "with your dietary or allergen restrictions"
+                ),
+                "incompatible_items": incompatible_items,
+            },
+        )
+
     if expected_total is not None and total_price != expected_total:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -147,9 +199,19 @@ def checkout_cart(
             ),
         )
 
+    validated_predicates = [
+        and_(
+            CartItem.id == item.id,
+            CartItem.dish_id == item.dish_id,
+            CartItem.restaurant_id == item.restaurant_id,
+            CartItem.quantity == item.quantity,
+        )
+        for item in cart_items
+    ]
+
     try:
         order = Order(
-            user_id=current_user.id,
+            user_id=user.id,
             restaurant_id=restaurant_id,
             total_price=total_price,
             status=OrderStatus.PENDING,
@@ -158,15 +220,30 @@ def checkout_cart(
         db.add(order)
         db.flush()
 
-        (
+        # Verify the exact validated cart snapshot is still intact when clearing.
+        deleted_rows = (
             db.query(CartItem)
-            .filter(CartItem.user_id == current_user.id)
+            .filter(CartItem.user_id == user.id, or_(*validated_predicates))
             .delete(synchronize_session=False)
         )
+        remaining_row = (
+            db.query(CartItem.id)
+            .filter(CartItem.user_id == user.id)
+            .first()
+        )
+        if deleted_rows != len(cart_items) or remaining_row is not None:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cart changed during checkout; please review and retry",
+            )
 
         db.commit()
         db.refresh(order, attribute_names=["id", "created_at", "status", "items"])
         return order
+    except HTTPException:
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(
