@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import re
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, or_
@@ -31,14 +32,19 @@ _DIET_STRICTNESS: dict[str, int] = {
 
 _VALID_VEG_TYPES: frozenset[str] = frozenset({"veg", "egg", "nonveg"})
 
+_ALLERGEN_SPLIT_RE = re.compile(r"[,;]+")
+
 UNKNOWN_ALLERGEN_TOKENS: frozenset[str] = frozenset({
     "unknown",
     "unspecified",
     "unverified",
+    "not_specified",
     "tbd",
     "n/a",
     "na",
     "n_a",
+    "n.a.",
+    "none_specified",
     "?",
 })
 
@@ -70,6 +76,8 @@ ALLERGEN_ALIASES: dict[str, str] = {
 
 def normalize_allergen(raw: str) -> str:
     """Normalize an allergen string to its canonical lowercase token."""
+    if not isinstance(raw, str):
+        return ""
     cleaned = " ".join(raw.strip().lower().replace("-", " ").replace("_", " ").split())
     if not cleaned:
         return ""
@@ -79,28 +87,33 @@ def normalize_allergen(raw: str) -> str:
 
 
 def normalize_allergens(values: Iterable[str] | None) -> set[str]:
-    """Normalize an iterable of allergen strings into canonical tokens."""
+    """Normalize an iterable (or delimited string) of allergens into canonical tokens."""
     if not values:
         return set()
     if isinstance(values, str):
-        values = values.split(",")
+        raw_items: Iterable[object] = _ALLERGEN_SPLIT_RE.split(values)
+    elif isinstance(values, Iterable):
+        raw_items = values
+    else:
+        return set()
     normalized: set[str] = set()
-    for value in values:
+    for value in raw_items:
         if not isinstance(value, str) or not value:
             continue
-        token = normalize_allergen(value)
-        if token:
-            normalized.add(token)
+        for part in _ALLERGEN_SPLIT_RE.split(value):
+            token = normalize_allergen(part)
+            if token:
+                normalized.add(token)
     return normalized
 
 
 def parse_dish_allergens(raw: str | None) -> list[str]:
-    """Parse and normalize a dish's comma-separated allergens field."""
+    """Parse and normalize a dish's comma- or semicolon-separated allergens field."""
     if not raw or not isinstance(raw, str):
         return []
     seen: list[str] = []
     seen_set: set[str] = set()
-    for part in raw.split(","):
+    for part in _ALLERGEN_SPLIT_RE.split(raw):
         token = normalize_allergen(part)
         if token and token not in seen_set:
             seen.append(token)
@@ -108,15 +121,24 @@ def parse_dish_allergens(raw: str | None) -> list[str]:
     return seen
 
 
+def _is_unknown_or_malformed_token(token: str) -> bool:
+    """Return True when a normalized token cannot be trusted as a known allergen."""
+    if token in UNKNOWN_ALLERGEN_TOKENS:
+        return True
+    return not any(ch.isalnum() for ch in token)
+
+
 def inspect_dish_allergens(
     raw: str | None,
 ) -> tuple[list[str], AllergenMetadataStatus]:
     """Return canonical dish allergens and metadata completeness status.
 
-    The empty string ``""`` represents an explicitly empty allergen list
-    (matching the imported dataset format ``",".join([])``). ``None`` is
-    treated as missing metadata, and sentinel tokens such as ``"unknown"``
-    or non-empty strings without valid tokens are treated as unknown.
+    The empty string ``""`` (or whitespace-only string) represents an explicitly
+    empty allergen list (matching the imported dataset format ``",".join([])``).
+    ``None`` is treated as missing metadata. Unknown sentinels (e.g.
+    ``"unknown"``, ``"n/a"``), non-alphanumeric segments (e.g. ``"---"``,
+    ``"???"``), and non-empty strings yielding no valid tokens (e.g. ``",,,"``,
+    ``";;;"``) are treated as ``"unknown"`` so callers fail closed.
     """
     if raw is None:
         return [], "missing"
@@ -125,15 +147,22 @@ def inspect_dish_allergens(
     if not raw.strip():
         return [], "known"
 
-    parsed = parse_dish_allergens(raw)
-    if not parsed:
-        return [], "unknown"
+    known_allergens: list[str] = []
+    seen_set: set[str] = set()
+    has_unknown = False
 
-    has_unknown = any(token in UNKNOWN_ALLERGEN_TOKENS for token in parsed)
-    known_allergens = [
-        token for token in parsed if token not in UNKNOWN_ALLERGEN_TOKENS
-    ]
-    if has_unknown:
+    for part in _ALLERGEN_SPLIT_RE.split(raw):
+        if not part.strip():
+            continue
+        token = normalize_allergen(part)
+        if not token or _is_unknown_or_malformed_token(token):
+            has_unknown = True
+            continue
+        if token not in seen_set:
+            known_allergens.append(token)
+            seen_set.add(token)
+
+    if has_unknown or not known_allergens:
         return known_allergens, "unknown"
     return known_allergens, "known"
 
