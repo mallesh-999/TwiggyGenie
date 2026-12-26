@@ -1,10 +1,15 @@
 
 from fastapi import APIRouter, HTTPException
 
-from app.dependencies import DBSession
+from app.dependencies import DBSession, OptionalCurrentUser
 from app.models.restaurant import Restaurant
 from app.models.dish import Dish
-from app.schemas.restaurant import RestaurantMenuResponse, RestaurantResponse
+from app.schemas.restaurant import (
+    DishResponse,
+    RestaurantMenuResponse,
+    RestaurantResponse,
+)
+from app.services.search import evaluate_dish_compatibility
 
 
 router = APIRouter(
@@ -46,7 +51,8 @@ def search_restaurants(
 @router.get("/{restaurant_id}/menu", response_model=RestaurantMenuResponse)
 def get_restaurant_menu(
     restaurant_id: str,
-    db: DBSession
+    db: DBSession,
+    current_user: OptionalCurrentUser,
 ):
     # Check whether the restaurant exists
     restaurant = db.query(Restaurant).filter(
@@ -64,9 +70,16 @@ def get_restaurant_menu(
         Dish.restaurant_id == restaurant_id
     ).all()
 
+    menu: list[DishResponse] = []
+    for dish in dishes:
+        item = DishResponse.model_validate(dish)
+        if current_user is not None:
+            item.compatibility = evaluate_dish_compatibility(dish, current_user)
+        menu.append(item)
+
     return {
         "restaurant_id": restaurant.id,
         "restaurant_name": restaurant.name,
-        "total_dishes": len(dishes),
-        "menu": dishes
+        "total_dishes": len(menu),
+        "menu": menu
     }

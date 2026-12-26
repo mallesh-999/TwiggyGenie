@@ -4,6 +4,23 @@ from pydantic import BaseModel, Field
 
 
 DietType = Literal["veg", "jain", "eggetarian", "nonveg"]
+AllergenMetadataStatus = Literal["known", "missing", "unknown"]
+CompatibilityReason = Literal[
+    "diet_incompatible",
+    "diet_metadata_unknown",
+    "allergen_conflict",
+    "allergen_metadata_missing",
+    "allergen_metadata_unknown",
+]
+
+
+class DishCompatibility(BaseModel):
+    is_compatible: bool
+    diet_compatible: bool
+    allergen_compatible: bool
+    allergen_metadata_status: AllergenMetadataStatus
+    conflicting_allergens: list[str] = Field(default_factory=list)
+    reasons: list[CompatibilityReason] = Field(default_factory=list)
 
 
 class DishSearchItem(BaseModel):
@@ -31,7 +48,10 @@ class DishSearchResponse(BaseModel):
 
 
 __all__ = [
+    "AllergenMetadataStatus",
+    "CompatibilityReason",
     "DietType",
+    "DishCompatibility",
     "DishSearchItem",
     "DishSearchResponse",
 ]

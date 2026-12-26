@@ -189,12 +189,12 @@ def test_order_history_newest_first_and_pagination(
     second_user: dict,
     place_order,
 ):
-    o1 = place_order(auth_user["headers"], [("D_TEST_1", 1)])
-    o2 = place_order(auth_user["headers"], [("D_TEST_2", 2)])
-    o3 = place_order(auth_user["headers"], [("D_TEST_3", 1)])
-    other = place_order(second_user["headers"], [("D_TEST_4", 1)])
+    o1 = place_order(second_user["headers"], [("D_TEST_1", 1)])
+    o2 = place_order(second_user["headers"], [("D_TEST_2", 2)])
+    o3 = place_order(second_user["headers"], [("D_TEST_3", 1)])
+    other = place_order(auth_user["headers"], [("D_TEST_4", 1)])
 
-    history = client.get("/api/orders/", headers=auth_user["headers"]).json()
+    history = client.get("/api/orders/", headers=second_user["headers"]).json()
     assert [o["id"] for o in history] == [o3["id"], o2["id"], o1["id"]]
     assert other["id"] not in [o["id"] for o in history]
     assert set(history[0].keys()) == {
@@ -206,16 +206,16 @@ def test_order_history_newest_first_and_pagination(
         "created_at",
     }
 
-    page1 = client.get("/api/orders/?skip=0&limit=2", headers=auth_user["headers"]).json()
-    page2 = client.get("/api/orders/?skip=2&limit=2", headers=auth_user["headers"]).json()
-    page3 = client.get("/api/orders/?skip=10&limit=2", headers=auth_user["headers"]).json()
+    page1 = client.get("/api/orders/?skip=0&limit=2", headers=second_user["headers"]).json()
+    page2 = client.get("/api/orders/?skip=2&limit=2", headers=second_user["headers"]).json()
+    page3 = client.get("/api/orders/?skip=10&limit=2", headers=second_user["headers"]).json()
     assert [o["id"] for o in page1] == [o3["id"], o2["id"]]
     assert [o["id"] for o in page2] == [o1["id"]]
     assert page3 == []
 
-    assert client.get("/api/orders/?skip=-1", headers=auth_user["headers"]).status_code == 422
-    assert client.get("/api/orders/?limit=0", headers=auth_user["headers"]).status_code == 422
-    assert client.get("/api/orders/?limit=101", headers=auth_user["headers"]).status_code == 422
+    assert client.get("/api/orders/?skip=-1", headers=second_user["headers"]).status_code == 422
+    assert client.get("/api/orders/?limit=0", headers=second_user["headers"]).status_code == 422
+    assert client.get("/api/orders/?limit=101", headers=second_user["headers"]).status_code == 422
 
 
 def test_order_detail_uses_single_join_query_and_blocks_cross_user_access(

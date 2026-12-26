@@ -175,9 +175,9 @@ def test_cart_isolation_between_users(
 def test_add_multiple_dishes_same_restaurant_allowed(
     client: TestClient,
     seeded_catalog: dict,
-    auth_user: dict,
+    second_user: dict,
 ):
-    headers = auth_user["headers"]
+    headers = second_user["headers"]
 
     r1 = client.post("/api/cart/items?dish_id=D_TEST_1&quantity=1", headers=headers)
     r2 = client.post("/api/cart/items?dish_id=D_TEST_2&quantity=2", headers=headers)
@@ -264,9 +264,9 @@ def test_view_cart_avoids_n_plus_one_queries(
     client: TestClient,
     test_engine: Engine,
     seeded_catalog: dict,
-    auth_user: dict,
+    second_user: dict,
 ):
-    headers = auth_user["headers"]
+    headers = second_user["headers"]
     for dish_id in ("D_TEST_1", "D_TEST_2", "D_TEST_3"):
         assert client.post(f"/api/cart/items?dish_id={dish_id}&quantity=1", headers=headers).status_code == 200
 

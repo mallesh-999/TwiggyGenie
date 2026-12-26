@@ -5,7 +5,7 @@ import os
 import secrets
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,7 @@ TOKEN_TTL_ENV_VAR = "TWIGGY_TOKEN_TTL_SECONDS"
 _WWW_AUTH_HEADER = {"WWW-Authenticate": "Bearer"}
 
 security = HTTPBearer()
+optional_security = HTTPBearer(auto_error=False)
 
 
 def generate_token() -> str:
@@ -62,12 +63,9 @@ def _normalize_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def get_current_user(
-    credentials: Annotated[
-        HTTPAuthorizationCredentials,
-        Depends(security)
-    ],
-    db: Annotated[Session, Depends(get_db)]
+def _resolve_user_from_credentials(
+    credentials: HTTPAuthorizationCredentials,
+    db: Session,
 ) -> User:
     raw_token = credentials.credentials.strip()
     if not raw_token:
@@ -99,3 +97,32 @@ def get_current_user(
             )
 
     return user
+
+
+def get_current_user(
+    credentials: Annotated[
+        HTTPAuthorizationCredentials,
+        Depends(security)
+    ],
+    db: Annotated[Session, Depends(get_db)]
+) -> User:
+    return _resolve_user_from_credentials(credentials, db)
+
+
+def get_optional_current_user(
+    request: Request,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(optional_security),
+    ],
+    db: Annotated[Session, Depends(get_db)],
+) -> User | None:
+    if request.headers.get("authorization") is None:
+        return None
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token",
+            headers=_WWW_AUTH_HEADER,
+        )
+    return _resolve_user_from_credentials(credentials, db)

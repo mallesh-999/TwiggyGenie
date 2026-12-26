@@ -72,12 +72,37 @@ def test_restaurant_menu_response_schema_and_exact_fields(
         "price",
         "prep_minutes",
         "rating",
+        "compatibility",
     }
     for dish in body["menu"]:
         assert set(dish.keys()) == expected_dish_keys
+        assert dish["compatibility"] is None
 
     parsed = RestaurantMenuResponse.model_validate(body)
     assert parsed.total_dishes == len(parsed.menu) == 3
+
+
+def test_restaurant_menu_authenticated_compatibility_schema(
+    client: TestClient,
+    seeded_catalog: dict,
+    auth_user: dict,
+):
+    response = client.get("/api/restaurants/R_TEST_1/menu", headers=auth_user["headers"])
+    assert response.status_code == 200
+    body = response.json()
+    expected_compat_keys = {
+        "is_compatible",
+        "diet_compatible",
+        "allergen_compatible",
+        "allergen_metadata_status",
+        "conflicting_allergens",
+        "reasons",
+    }
+    for dish in body["menu"]:
+        assert dish["compatibility"] is not None
+        assert set(dish["compatibility"].keys()) == expected_compat_keys
+
+    RestaurantMenuResponse.model_validate(body)
 
 
 def test_cart_endpoints_response_schema_compatibility(

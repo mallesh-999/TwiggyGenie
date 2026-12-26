@@ -12,6 +12,10 @@ from app.schemas.cart import (
     CartResponse,
     CartUpdateResponse,
 )
+from app.services.search import (
+    evaluate_dish_compatibility,
+    format_compatibility_rejection_detail,
+)
 
 
 router = APIRouter(
@@ -63,6 +67,13 @@ def add_to_cart(
         )
 
     _ensure_restaurant_open(db, dish.restaurant_id)
+
+    compatibility = evaluate_dish_compatibility(dish, current_user)
+    if not compatibility.is_compatible:
+        raise HTTPException(
+            status_code=400,
+            detail=format_compatibility_rejection_detail(compatibility),
+        )
 
     # Enforce single-restaurant carts without altering existing items.
     existing_other_restaurant = db.query(CartItem.id).filter(

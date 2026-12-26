@@ -1,5 +1,7 @@
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.dish import DishCompatibility
+
 
 class RestaurantResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -24,12 +26,13 @@ class DishResponse(BaseModel):
     restaurant_id: str
     name: str
     veg_type: str
-    jain_friendly: bool
+    jain_friendly: bool | None = None
     spice_level: int | None = None
-    allergens: str = ""
+    allergens: str | None = ""
     price: int = Field(ge=0)
     prep_minutes: int | None = None
     rating: float | None = None
+    compatibility: DishCompatibility | None = None
 
 
 class RestaurantMenuResponse(BaseModel):
