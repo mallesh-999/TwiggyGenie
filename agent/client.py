@@ -132,11 +132,14 @@ class TwiggyBackendClient:
     def search_restaurants(
         self,
         *,
+        query: str | None = None,
         city: str | None = None,
         cuisine: str | None = None,
         is_open: bool | None = None,
     ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {}
+        if query is not None and query.strip():
+            params["query"] = query.strip()
         if city is not None:
             params["city"] = city
         if cuisine is not None:

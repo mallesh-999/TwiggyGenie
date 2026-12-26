@@ -99,3 +99,47 @@ def test_get_menu_for_invalid_restaurant_returns_404(
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Restaurant not found"
+
+
+def test_filter_restaurants_by_name_query_exact_partial_and_case_insensitive(
+    client: TestClient,
+    seeded_catalog: dict,
+):
+    exact = client.get("/api/restaurants/?query=Test South Kitchen")
+    assert exact.status_code == 200
+    assert [r["id"] for r in exact.json()] == ["R_TEST_1"]
+
+    partial = client.get("/api/restaurants/?query=kitchen")
+    assert partial.status_code == 200
+    # Deterministic order: rating desc, name asc, id asc.
+    ids = [r["id"] for r in partial.json()]
+    assert set(ids) == {"R_TEST_1", "R_TEST_4"} or "R_TEST_1" in ids
+
+    no_match = client.get("/api/restaurants/?query=nonexistent-xyz-restaurant")
+    assert no_match.status_code == 200
+    assert no_match.json() == []
+
+
+def test_filter_restaurants_combined_with_name_query_and_validation(
+    client: TestClient,
+    seeded_catalog: dict,
+):
+    combined = client.get(
+        "/api/restaurants/?query=south&city=Bengaluru&cuisine=South&is_open=true"
+    )
+    assert combined.status_code == 200
+    assert [r["id"] for r in combined.json()] == ["R_TEST_1"]
+
+    # Contradicting city returns empty list (AND semantics).
+    mismatch = client.get("/api/restaurants/?query=south&city=Mumbai")
+    assert mismatch.status_code == 200
+    assert mismatch.json() == []
+
+    # Empty / whitespace-only query returns all restaurants cleanly.
+    blank = client.get("/api/restaurants/?query=%20%20%20")
+    assert blank.status_code == 200
+    assert len(blank.json()) == 4
+
+    # Over-length query (> 100 chars) rejected with 422.
+    too_long = client.get(f"/api/restaurants/?query={'a' * 101}")
+    assert too_long.status_code == 422

@@ -1,5 +1,7 @@
 
-from fastapi import APIRouter, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query
 
 from app.dependencies import DBSession, OptionalCurrentUser
 from app.models.restaurant import Restaurant
@@ -21,31 +23,44 @@ router = APIRouter(
 @router.get("/", response_model=list[RestaurantResponse])
 def search_restaurants(
     db: DBSession,
+    query: Annotated[str | None, Query(max_length=100)] = None,
     city: str | None = None,
     cuisine: str | None = None,
-    is_open: bool | None = None
+    is_open: bool | None = None,
 ):
-    query = db.query(Restaurant)
+    stmt = db.query(Restaurant)
+
+    # Filter restaurants by name (case-insensitive partial match)
+    if query is not None:
+        cleaned_query = query.strip()
+        if cleaned_query:
+            stmt = stmt.filter(
+                Restaurant.name.ilike(f"%{cleaned_query}%")
+            )
 
     # Filter restaurants by city
-    if city:
-        query = query.filter(
-            Restaurant.city.ilike(f"%{city}%")
+    if city and city.strip():
+        stmt = stmt.filter(
+            Restaurant.city.ilike(f"%{city.strip()}%")
         )
 
     # Filter restaurants by cuisine
-    if cuisine:
-        query = query.filter(
-            Restaurant.cuisine.ilike(f"%{cuisine}%")
+    if cuisine and cuisine.strip():
+        stmt = stmt.filter(
+            Restaurant.cuisine.ilike(f"%{cuisine.strip()}%")
         )
 
     # Filter restaurants by availability
     if is_open is not None:
-        query = query.filter(
+        stmt = stmt.filter(
             Restaurant.is_open == is_open
         )
 
-    return query.all()
+    return stmt.order_by(
+        Restaurant.rating.desc(),
+        Restaurant.name.asc(),
+        Restaurant.id.asc(),
+    ).all()
 
 
 @router.get("/{restaurant_id}/menu", response_model=RestaurantMenuResponse)

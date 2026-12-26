@@ -50,6 +50,14 @@ class EmptyToolInput(BaseModel):
 class SearchRestaurantsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    query: str | None = Field(
+        default=None,
+        max_length=100,
+        description=(
+            "Optional restaurant name keyword (case-insensitive partial match, "
+            "e.g. 'Spice Garden', max 100 chars)."
+        ),
+    )
     city: str | None = Field(
         default=None,
         description="Optional city name filter (case-insensitive substring match, e.g. 'Bengaluru').",
@@ -62,6 +70,14 @@ class SearchRestaurantsInput(BaseModel):
         default=None,
         description="Optional availability filter: true for open restaurants only, false for closed, omit for both.",
     )
+
+    @field_validator("query")
+    @classmethod
+    def normalize_optional_query(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class GetRestaurantMenuInput(BaseModel):
@@ -289,6 +305,7 @@ def build_tools(
 
     def _search_restaurants(args: SearchRestaurantsInput) -> list[dict[str, Any]]:
         restaurants = client.search_restaurants(
+            query=args.query,
             city=args.city,
             cuisine=args.cuisine,
             is_open=args.is_open,
@@ -484,10 +501,10 @@ def build_tools(
         ToolSpec(
             name="search_restaurants",
             description=(
-                "Discover restaurants filtered by optional city, cuisine, and open status "
-                "(no name search parameter). Use when browsing restaurants rather than "
-                "specific dishes. Returns untrusted restaurant summaries with IDs, ratings, "
-                "and open status."
+                "Discover restaurants filtered by optional restaurant name query (partial match, "
+                "max 100 chars), city, cuisine, and open status. Use when looking up a restaurant "
+                "by name or browsing restaurants rather than specific dishes. Returns untrusted "
+                "restaurant summaries sorted by rating, name, and ID."
             ),
             input_schema=SearchRestaurantsInput,
             safety_level=TOOL_SAFETY_LEVELS["search_restaurants"],
