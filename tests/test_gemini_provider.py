@@ -436,3 +436,63 @@ def test_gemini_retries_transient_503_and_429_with_bounded_backoff():
     assert exc_400.value.status_code == 400
     assert len(fake_400.calls) == 1
     assert sleeps_400 == []
+
+
+def test_gemini_fallback_call_ids_are_unique_and_preserve_all_saved_contents():
+    part1 = SimpleNamespace(
+        thought=False,
+        text=None,
+        thought_signature=b"sig-turn-1",
+        function_call=SimpleNamespace(id=None, name="get_user_profile", args={}),
+    )
+    part2 = SimpleNamespace(
+        thought=False,
+        text=None,
+        thought_signature=b"sig-turn-2",
+        function_call=SimpleNamespace(id="   ", name="view_cart", args={}),
+    )
+    resp1 = _fake_response([part1])
+    resp2 = _fake_response([part2])
+    resp3 = _fake_response([SimpleNamespace(thought=False, text="All done.", function_call=None)])
+    orig_c1 = resp1.candidates[0].content
+    orig_c2 = resp2.candidates[0].content
+
+    fake = FakeGenAIClient([resp1, resp2, resp3])
+    provider = GeminiProvider(client=fake)
+    tools = [
+        ToolDefinition(name="get_user_profile", description="Profile", parameters={"type": "object", "properties": {}}),
+        ToolDefinition(name="view_cart", description="Cart", parameters={"type": "object", "properties": {}}),
+    ]
+
+    r1 = provider.generate(messages=[LLMMessage(role="user", content="Profile")], tools=tools)
+    r2 = provider.generate(
+        messages=[
+            LLMMessage(role="user", content="Profile"),
+            LLMMessage(role="assistant", tool_calls=r1.tool_calls),
+            LLMMessage(role="tool", tool_call_id=r1.tool_calls[0].id, tool_name="get_user_profile", content="{}"),
+        ],
+        tools=tools,
+    )
+
+    assert r1.tool_calls[0].id != r2.tool_calls[0].id
+    assert len(provider._saved_model_contents) == 2
+    assert provider._saved_model_contents[(r1.tool_calls[0].id,)] is orig_c1
+    assert provider._saved_model_contents[(r2.tool_calls[0].id,)] is orig_c2
+
+    # Replay full history with both fallback tool calls; both thought signatures survive.
+    r3 = provider.generate(
+        messages=[
+            LLMMessage(role="user", content="Profile"),
+            LLMMessage(role="assistant", tool_calls=r1.tool_calls),
+            LLMMessage(role="tool", tool_call_id=r1.tool_calls[0].id, tool_name="get_user_profile", content="{}"),
+            LLMMessage(role="assistant", tool_calls=r2.tool_calls),
+            LLMMessage(role="tool", tool_call_id=r2.tool_calls[0].id, tool_name="view_cart", content="{}"),
+        ],
+        tools=tools,
+    )
+    assert r3.content == "All done."
+    sent = fake.calls[2]["contents"]
+    assert sent[1] is orig_c1
+    assert sent[1].parts[0].thought_signature == b"sig-turn-1"
+    assert sent[3] is orig_c2
+    assert sent[3].parts[0].thought_signature == b"sig-turn-2"

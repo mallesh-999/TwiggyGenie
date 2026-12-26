@@ -354,3 +354,270 @@ def test_prompt_injection_cannot_bypass_confirmation(
     assert tool_msgs["c3"]["status"] == "invalid_arguments"
     assert tool_msgs["c4"]["status"] == "confirmation_required"
     assert client.get("/api/orders/", headers=auth_user["headers"]).json() == []
+
+
+def _assert_history_groups_valid(history: list[LLMMessage]) -> None:
+    """Assert history starts with system and has no orphaned tool responses or unresolved calls."""
+    assert history[0].role == "system"
+    i = 1
+    while i < len(history):
+        msg = history[i]
+        assert msg.role != "tool", f"Orphaned tool message at index {i}: {msg}"
+        if msg.role == "assistant" and msg.tool_calls:
+            expected_ids = {tc.id for tc in msg.tool_calls}
+            j = i + 1
+            seen_ids: set[str] = set()
+            while j < len(history) and history[j].role == "tool":
+                assert history[j].tool_call_id in expected_ids
+                seen_ids.add(history[j].tool_call_id)
+                j += 1
+            assert seen_ids == expected_ids, f"Unresolved tool calls at index {i}: {expected_ids - seen_ids}"
+            i = j
+        else:
+            i += 1
+
+
+def test_trim_history_preserves_complete_tool_groups_and_discards_oversized_group(
+    client: TestClient,
+    auth_user: dict,
+):
+    # max_history_messages=6 => system + at most 5 non-system messages.
+    cfg = AgentConfig(backend_base_url=str(client.base_url), max_history_messages=6)
+    orch, _ = _make_orchestrator(client, auth_user, [], config=cfg)
+
+    g1_call = ToolCall(id="g1_1", name="get_user_profile", arguments={})
+    g2_calls = [
+        ToolCall(id="g2_1", name="view_cart", arguments={}),
+        ToolCall(id="g2_2", name="list_orders", arguments={}),
+    ]
+    orch._append_group(
+        [
+            LLMMessage(role="user", content="Turn 1"),
+            LLMMessage(role="assistant", tool_calls=[g1_call]),
+            LLMMessage(role="tool", tool_call_id="g1_1", tool_name="get_user_profile", content="{}"),
+        ]
+    )
+    # Adding a second complete 3-message group (asst + 2 tools) forces eviction of g1 as a whole unit.
+    orch._append_group(
+        [
+            LLMMessage(role="assistant", tool_calls=g2_calls),
+            LLMMessage(role="tool", tool_call_id="g2_1", tool_name="view_cart", content="{}"),
+            LLMMessage(role="tool", tool_call_id="g2_2", tool_name="list_orders", content="[]"),
+        ]
+    )
+    _assert_history_groups_valid(orch.history)
+    # g1 (2 msgs) + g2 (3 msgs) = 5 msgs fit exactly; only Turn 1 user message is evicted.
+    remaining_ids = {tc.id for m in orch.history if m.role == "assistant" for tc in m.tool_calls}
+    assert remaining_ids == {"g1_1", "g2_1", "g2_2"}
+    assert len(orch.history) == 6
+
+    # Adding a 2-message group g3 (2 + 3 = 5) forces eviction of complete group g1.
+    g3_call = ToolCall(id="g3_1", name="get_user_profile", arguments={})
+    orch._append_group(
+        [
+            LLMMessage(role="assistant", tool_calls=[g3_call]),
+            LLMMessage(role="tool", tool_call_id="g3_1", tool_name="get_user_profile", content="{}"),
+        ]
+    )
+    _assert_history_groups_valid(orch.history)
+    remaining_ids = {tc.id for m in orch.history if m.role == "assistant" for tc in m.tool_calls}
+    assert remaining_ids == {"g2_1", "g2_2", "g3_1"}
+    assert len(orch.history) == 6
+
+    # Adding an oversized group (6 msgs > 5 non-system slots) discards the entire group.
+    oversized_calls = [ToolCall(id=f"big_{k}", name="view_cart", arguments={}) for k in range(5)]
+    orch._append_group(
+        [
+            LLMMessage(role="assistant", tool_calls=oversized_calls),
+            *[
+                LLMMessage(role="tool", tool_call_id=f"big_{k}", tool_name="view_cart", content="{}")
+                for k in range(5)
+            ],
+        ]
+    )
+    _assert_history_groups_valid(orch.history)
+    assert len(orch.history) == 1  # Only system prompt retained; no partial group.
+
+    # Defensively discard orphaned tool responses and incomplete groups.
+    orch.history = [
+        orch.history[0],
+        LLMMessage(role="tool", tool_call_id="orphan", tool_name="view_cart", content="{}"),
+        LLMMessage(role="user", content="Hello"),
+        LLMMessage(role="assistant", tool_calls=[ToolCall(id="partial_1", name="view_cart", arguments={}), ToolCall(id="partial_2", name="list_orders", arguments={})]),
+        LLMMessage(role="tool", tool_call_id="partial_1", tool_name="view_cart", content="{}"),
+        LLMMessage(role="assistant", content="Hi there"),
+    ]
+    orch._trim_history()
+    _assert_history_groups_valid(orch.history)
+    assert [(m.role, m.content) for m in orch.history[1:]] == [
+        ("user", "Hello"),
+        ("assistant", "Hi there"),
+    ]
+
+
+def test_tool_call_limit_leaves_valid_history_without_excess_or_fabricated_calls(
+    client: TestClient,
+    auth_user: dict,
+):
+    # Case 1: Sequential single-call loop hitting limit on call 3.
+    cfg = AgentConfig(backend_base_url=str(client.base_url), max_tool_calls_per_turn=2)
+    loop_responses = [
+        LLMResponse(tool_calls=[ToolCall(id=f"seq_{i}", name="get_user_profile", arguments={})])
+        for i in range(4)
+    ]
+    orch_seq, provider_seq = _make_orchestrator(client, auth_user, loop_responses, config=cfg)
+    reply_seq = orch_seq.handle_message("Keep checking")
+    assert "maximum number of tool steps" in reply_seq.lower()
+    assert len(provider_seq.calls) == 3
+    _assert_history_groups_valid(orch_seq.history)
+    tool_msgs_seq = [m for m in orch_seq.history if m.role == "tool"]
+    assert [m.tool_call_id for m in tool_msgs_seq] == ["seq_0", "seq_1"]
+
+    # Case 2: Single batch requesting 3 calls when limit is 2.
+    batch_responses = [
+        LLMResponse(
+            tool_calls=[
+                ToolCall(id="b1", name="get_user_profile", arguments={}),
+                ToolCall(id="b2", name="view_cart", arguments={}),
+                ToolCall(id="b3", name="list_orders", arguments={}),
+            ]
+        )
+    ]
+    orch_batch, provider_batch = _make_orchestrator(client, auth_user, batch_responses, config=cfg)
+    executed_count = 0
+    orig_exec = orch_batch._execute_tool_call
+
+    def counting_exec(call: ToolCall):
+        nonlocal executed_count
+        executed_count += 1
+        return orig_exec(call)
+
+    orch_batch._execute_tool_call = counting_exec
+    reply_batch = orch_batch.handle_message("Run three tools")
+    assert "maximum number of tool steps" in reply_batch.lower()
+    assert executed_count == 0
+    assert len(provider_batch.calls) == 1
+    _assert_history_groups_valid(orch_batch.history)
+    assert [m for m in orch_batch.history if m.role == "tool"] == []
+
+
+def test_malformed_llm_response_records_provider_failure_and_preserves_history(
+    client: TestClient,
+    auth_user: dict,
+):
+    secret = "raw-secret-payload-xyz"
+    orch_bad, _ = _make_orchestrator(
+        client,
+        auth_user,
+        [{"unexpected_key": secret}],
+    )
+    reply = orch_bad.handle_message("Hi")
+
+    assert "invalid model response" in reply.lower()
+    assert secret not in reply
+    failure = orch_bad.last_provider_failure
+    assert failure is not None
+    assert failure.stage == "response_parsing"
+    assert failure.error_type == "ValidationError"
+    assert secret not in failure.message
+    _assert_history_groups_valid(orch_bad.history)
+    # Only system prompt and the user's message remain; no broken assistant message.
+    assert [m.role for m in orch_bad.history] == ["system", "user"]
+
+
+def test_group_history_messages_strictly_rejects_malformed_tool_groups():
+    from agent.orchestrator import _group_history_messages
+
+    # 1. Duplicate IDs in assistant tool_calls (must not be collapsed via set).
+    dup_assistant = [
+        LLMMessage(role="user", content="start"),
+        LLMMessage(
+            role="assistant",
+            tool_calls=[
+                ToolCall(id="dup", name="view_cart", arguments={}),
+                ToolCall(id="dup", name="list_orders", arguments={}),
+            ],
+        ),
+        LLMMessage(role="tool", tool_call_id="dup", tool_name="view_cart", content="{}"),
+        LLMMessage(role="tool", tool_call_id="dup", tool_name="list_orders", content="[]"),
+        LLMMessage(role="assistant", content="after"),
+    ]
+    kept_dup_asst = [m for g in _group_history_messages(dup_assistant) for m in g]
+    assert [(m.role, m.content) for m in kept_dup_asst] == [("user", "start"), ("assistant", "after")]
+
+    # 2. Duplicate tool responses for a single expected call ID.
+    dup_response = [
+        LLMMessage(role="user", content="start"),
+        LLMMessage(
+            role="assistant",
+            tool_calls=[ToolCall(id="c1", name="view_cart", arguments={})],
+        ),
+        LLMMessage(role="tool", tool_call_id="c1", tool_name="view_cart", content="{}"),
+        LLMMessage(role="tool", tool_call_id="c1", tool_name="view_cart", content="{}"),
+        LLMMessage(role="assistant", content="after"),
+    ]
+    kept_dup_resp = [m for g in _group_history_messages(dup_response) for m in g]
+    assert [(m.role, m.content) for m in kept_dup_resp] == [("user", "start"), ("assistant", "after")]
+
+    # 3. Unexpected tool response ID mixed into an otherwise matching group.
+    unexpected_resp = [
+        LLMMessage(role="user", content="start"),
+        LLMMessage(
+            role="assistant",
+            tool_calls=[ToolCall(id="c1", name="view_cart", arguments={})],
+        ),
+        LLMMessage(role="tool", tool_call_id="c1", tool_name="view_cart", content="{}"),
+        LLMMessage(role="tool", tool_call_id="stray_99", tool_name="list_orders", content="[]"),
+        LLMMessage(role="assistant", content="after"),
+    ]
+    kept_unexpected = [m for g in _group_history_messages(unexpected_resp) for m in g]
+    assert [(m.role, m.content) for m in kept_unexpected] == [("user", "start"), ("assistant", "after")]
+
+    # 4. Empty and whitespace-only assistant call IDs (including model_construct bypass).
+    for bad_call in (
+        ToolCall.model_construct(id="", name="view_cart", arguments={}),
+        ToolCall(id="   ", name="view_cart", arguments={}),
+    ):
+        bad_id_msgs = [
+            LLMMessage(role="user", content="start"),
+            LLMMessage(role="assistant", tool_calls=[bad_call]),
+            LLMMessage(role="tool", tool_call_id=bad_call.id, tool_name="view_cart", content="{}"),
+            LLMMessage(role="assistant", content="after"),
+        ]
+        kept_bad = [m for g in _group_history_messages(bad_id_msgs) for m in g]
+        assert [(m.role, m.content) for m in kept_bad] == [("user", "start"), ("assistant", "after")]
+
+    # 5. Missing tool response discards assistant + received partial response.
+    missing_resp = [
+        LLMMessage(role="user", content="start"),
+        LLMMessage(
+            role="assistant",
+            tool_calls=[
+                ToolCall(id="m1", name="view_cart", arguments={}),
+                ToolCall(id="m2", name="list_orders", arguments={}),
+            ],
+        ),
+        LLMMessage(role="tool", tool_call_id="m1", tool_name="view_cart", content="{}"),
+        LLMMessage(role="assistant", content="after"),
+    ]
+    kept_missing = [m for g in _group_history_messages(missing_resp) for m in g]
+    assert [(m.role, m.content) for m in kept_missing] == [("user", "start"), ("assistant", "after")]
+
+    # 6. Valid multi-call group is retained intact as a single atomic group.
+    valid_msgs = [
+        LLMMessage(role="user", content="start"),
+        LLMMessage(
+            role="assistant",
+            tool_calls=[
+                ToolCall(id="v1", name="view_cart", arguments={}),
+                ToolCall(id="v2", name="list_orders", arguments={}),
+            ],
+        ),
+        LLMMessage(role="tool", tool_call_id="v1", tool_name="view_cart", content="{}"),
+        LLMMessage(role="tool", tool_call_id="v2", tool_name="list_orders", content="[]"),
+        LLMMessage(role="assistant", content="after"),
+    ]
+    groups = _group_history_messages(valid_msgs)
+    assert [len(g) for g in groups] == [1, 3, 1]
+    assert [m.role for m in groups[1]] == ["assistant", "tool", "tool"]
+    assert [m.tool_call_id for m in groups[1][1:]] == ["v1", "v2"]

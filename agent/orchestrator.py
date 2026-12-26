@@ -33,6 +33,70 @@ _CART_MUTATING_TOOLS: frozenset[str] = frozenset({
 })
 
 
+def _group_history_messages(messages: list[LLMMessage]) -> list[list[LLMMessage]]:
+    """Partition non-system history into atomic conversational groups.
+
+    An assistant message containing ``tool_calls`` is retained only when:
+    - Every call ID is a non-empty, non-whitespace-only string and unique within
+      the assistant message.
+    - Immediately following consecutive ``tool`` messages provide strictly one
+      response per expected call ID (no duplicates, no unexpected IDs, none missing).
+
+    Malformed groups (assistant + all consecutive ``tool`` messages) and
+    orphaned ``tool`` messages are discarded in full.
+    """
+    groups: list[list[LLMMessage]] = []
+    i = 0
+    total = len(messages)
+    while i < total:
+        msg = messages[i]
+        if msg.role == "tool":
+            # Never retain an orphaned tool response without its assistant call.
+            i += 1
+            continue
+
+        if msg.role == "assistant" and msg.tool_calls:
+            expected_ids: set[str] = set()
+            valid = True
+            for tc in msg.tool_calls:
+                call_id = tc.id
+                if not isinstance(call_id, str) or not call_id.strip():
+                    valid = False
+                    break
+                if call_id in expected_ids:
+                    valid = False
+                    break
+                expected_ids.add(call_id)
+
+            j = i + 1
+            tool_msgs: list[LLMMessage] = []
+            seen_ids: set[str] = set()
+            while j < total and messages[j].role == "tool":
+                tool_msg = messages[j]
+                if valid:
+                    resp_id = tool_msg.tool_call_id
+                    if not isinstance(resp_id, str) or not resp_id.strip():
+                        valid = False
+                    elif resp_id not in expected_ids:
+                        valid = False
+                    elif resp_id in seen_ids:
+                        valid = False
+                    else:
+                        seen_ids.add(resp_id)
+                        tool_msgs.append(tool_msg)
+                j += 1
+
+            if valid and len(tool_msgs) == len(msg.tool_calls) and seen_ids == expected_ids:
+                groups.append([msg, *tool_msgs])
+            # Discard entire malformed group (assistant + all consecutive tool msgs).
+            i = j
+            continue
+
+        groups.append([msg])
+        i += 1
+    return groups
+
+
 class TwiggyOrchestrator:
     """Orchestrates multi-turn tool calling with application-owned confirmation gates."""
 
@@ -84,13 +148,25 @@ class TwiggyOrchestrator:
         self.history.append(message)
         self._trim_history()
 
+    def _append_group(self, messages: list[LLMMessage]) -> None:
+        self.history.extend(messages)
+        self._trim_history()
+
     def _trim_history(self) -> None:
-        """Keep the system message pinned while bounding conversation history length."""
+        """Keep the system message pinned while preserving complete tool-call groups."""
         max_non_system = self.config.max_history_messages - 1
-        non_system = self.history[1:]
-        if len(non_system) > max_non_system:
-            non_system = non_system[-max_non_system:]
-        self.history = [self._system_message, *non_system]
+        groups = _group_history_messages(self.history[1:])
+        kept_reversed: list[list[LLMMessage]] = []
+        used = 0
+        for group in reversed(groups):
+            if used + len(group) > max_non_system:
+                # Discard the whole group (never keep a partial group) and stop
+                # so retained history remains a contiguous recent suffix.
+                break
+            kept_reversed.append(group)
+            used += len(group)
+        kept = [msg for group in reversed(kept_reversed) for msg in group]
+        self.history = [self._system_message, *kept]
 
     def _record_pending_checkout(self, tool_result: dict[str, Any]) -> None:
         cart = tool_result.get("cart")
@@ -203,7 +279,12 @@ class TwiggyOrchestrator:
             if not isinstance(raw_response, LLMResponse):
                 try:
                     response = LLMResponse.model_validate(raw_response)
-                except ValidationError:
+                except ValidationError as exc:
+                    self.last_provider_failure = ProviderFailure(
+                        stage="response_parsing",
+                        error_type=type(exc).__name__,
+                        message="Provider returned an invalid response payload",
+                    )
                     return (
                         "Sorry, the assistant received an invalid model response. "
                         "Please try again."
@@ -216,26 +297,26 @@ class TwiggyOrchestrator:
                 self._append_message(LLMMessage(role="assistant", content=reply))
                 return reply
 
-            self._append_message(
-                LLMMessage(
-                    role="assistant",
-                    content=response.content,
-                    tool_calls=response.tool_calls,
+            remaining_budget = self.config.max_tool_calls_per_turn - tool_calls_used
+            if remaining_budget <= 0 or len(response.tool_calls) > remaining_budget:
+                # Terminate before executing or recording unresolved tool calls.
+                limit_msg = (
+                    "I reached the maximum number of tool steps for this request. "
+                    "Please refine your request and try again."
                 )
+                self._append_message(LLMMessage(role="assistant", content=limit_msg))
+                return limit_msg
+
+            assistant_msg = LLMMessage(
+                role="assistant",
+                content=response.content,
+                tool_calls=response.tool_calls,
             )
-
+            tool_messages: list[LLMMessage] = []
             for call in response.tool_calls:
-                if tool_calls_used >= self.config.max_tool_calls_per_turn:
-                    limit_msg = (
-                        "I reached the maximum number of tool steps for this request. "
-                        "Please refine your request and try again."
-                    )
-                    self._append_message(LLMMessage(role="assistant", content=limit_msg))
-                    return limit_msg
-
                 tool_calls_used += 1
                 result = self._execute_tool_call(call)
-                self._append_message(
+                tool_messages.append(
                     LLMMessage(
                         role="tool",
                         tool_call_id=call.id,
@@ -243,6 +324,7 @@ class TwiggyOrchestrator:
                         content=format_tool_result_for_llm(call.name, result),
                     )
                 )
+            self._append_group([assistant_msg, *tool_messages])
 
     # --- Application-level confirmation handlers (never exposed as LLM tools) ---
 

@@ -230,7 +230,11 @@ def _to_gemini_contents(
     return system_instruction, contents
 
 
-def _parse_gemini_response(response: Any) -> LLMResponse:
+def _parse_gemini_response(
+    response: Any,
+    *,
+    fallback_id_factory: Callable[[int], str] | None = None,
+) -> LLMResponse:
     """Parse a Gemini generate_content response into a provider-agnostic LLMResponse."""
     prompt_feedback = getattr(response, "prompt_feedback", None)
     if prompt_feedback is not None and getattr(prompt_feedback, "block_reason", None):
@@ -298,10 +302,16 @@ def _parse_gemini_response(response: Any) -> LLMResponse:
                         stage="response_parsing",
                         error_type="MalformedFunctionCallError",
                     ) from None
-            call_id = getattr(fc, "id", None) or f"gemini_call_{idx}"
+            raw_id = getattr(fc, "id", None)
+            if raw_id is not None and str(raw_id).strip():
+                call_id = str(raw_id).strip()
+            elif fallback_id_factory is not None:
+                call_id = fallback_id_factory(idx)
+            else:
+                call_id = f"gemini_call_{idx}"
             tool_calls.append(
                 ToolCall(
-                    id=str(call_id),
+                    id=call_id,
                     name=name.strip(),
                     arguments=args,
                 )
@@ -355,6 +365,7 @@ class GeminiProvider(LLMProvider):
         self._sleep_fn = sleep_fn
         # Preserves raw Gemini Content (e.g., thought_signature) for multi-turn tool calls.
         self._saved_model_contents: dict[tuple[str, ...], Any] = {}
+        self._fallback_call_counter = 0
         self._raw_api_key: str | None = None
 
         if client is not None:
@@ -376,6 +387,10 @@ class GeminiProvider(LLMProvider):
     def __repr__(self) -> str:
         auth_state = "configured" if self._api_key_configured else "injected_client"
         return f"GeminiProvider(model={self.model!r}, api_key={auth_state!r})"
+
+    def _next_fallback_call_id(self, idx: int) -> str:
+        self._fallback_call_counter += 1
+        return f"gemini_call_{self._fallback_call_counter}_{idx}"
 
     def generate(
         self,
@@ -450,7 +465,10 @@ class GeminiProvider(LLMProvider):
                     status_code=None,
                 ) from None
 
-        parsed = _parse_gemini_response(response)
+        parsed = _parse_gemini_response(
+            response,
+            fallback_id_factory=self._next_fallback_call_id,
+        )
         if parsed.tool_calls:
             candidates = getattr(response, "candidates", None) or []
             raw_content = getattr(candidates[0], "content", None) if candidates else None
