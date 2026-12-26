@@ -495,3 +495,200 @@ def test_cart_fingerprint_requires_valid_restaurant_id_and_binds_to_it():
     }
     with pytest.raises(ValueError, match="does not match"):
         compute_cart_fingerprint(mismatch_cart)
+
+
+def test_menu_request_sends_bearer_token_and_preserves_other_request_auth():
+    secret = "menu-secret-bearer-token-9876"
+    seen: dict[str, str | None] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen[request.url.path] = request.headers.get("Authorization")
+        if request.url.path == "/api/restaurants/":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/restaurants/R001/menu":
+            return httpx.Response(
+                200,
+                json={
+                    "restaurant_id": "R001",
+                    "restaurant_name": "Spice Test",
+                    "total_dishes": 2,
+                    "menu": [
+                        {
+                            "id": "D1",
+                            "restaurant_id": "R001",
+                            "name": "Masala Dosa",
+                            "veg_type": "veg",
+                            "price": 180,
+                            "compatibility": {
+                                "is_compatible": True,
+                                "diet_compatible": True,
+                                "allergen_compatible": True,
+                                "allergen_metadata_status": "known",
+                                "conflicting_allergens": [],
+                                "reasons": [],
+                            },
+                        },
+                        {
+                            "id": "D2",
+                            "restaurant_id": "R001",
+                            "name": "Peanut Idli",
+                            "veg_type": "veg",
+                            "price": 120,
+                            "compatibility": {
+                                "is_compatible": False,
+                                "diet_compatible": True,
+                                "allergen_compatible": False,
+                                "allergen_metadata_status": "known",
+                                "conflicting_allergens": ["peanut"],
+                                "reasons": ["allergen_conflict"],
+                            },
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    client = _mock_client(handler, bearer_token=secret)
+    menu = client.get_restaurant_menu("R001")
+    client.search_restaurants(city="Bengaluru")
+    client.view_cart()
+    client.get_user_profile()
+
+    assert seen["/api/restaurants/R001/menu"] == f"Bearer {secret}"
+    assert seen["/api/restaurants/"] is None
+    assert seen["/api/cart/"] == f"Bearer {secret}"
+    assert seen["/api/auth/me"] == f"Bearer {secret}"
+    assert menu["menu"][0]["compatibility"]["is_compatible"] is True
+    assert menu["menu"][1]["compatibility"]["conflicting_allergens"] == ["peanut"]
+
+
+def test_menu_missing_or_invalid_token_fails_safely_without_leaking(
+    caplog: pytest.LogCaptureFixture,
+):
+    secret = "invalid-menu-secret-token-should-not-leak"
+
+    # Missing token fails closed before transport call.
+    called = False
+
+    def should_not_call(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={})
+
+    no_auth = _mock_client(should_not_call, bearer_token=None)
+    with pytest.raises(BackendAPIError) as missing_exc:
+        no_auth.get_restaurant_menu("R001")
+    assert missing_exc.value.status_code == 401
+    assert called is False
+
+    # Invalid token returns sanitized 401 and does not leak in logs, repr, or exception.
+    def reject_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == f"Bearer {secret}"
+        return httpx.Response(401, json={"detail": "Invalid authentication token"})
+
+    invalid_client = _mock_client(reject_handler, bearer_token=secret)
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(BackendAPIError) as invalid_exc:
+            invalid_client.get_restaurant_menu("R001")
+    assert invalid_exc.value.status_code == 401
+    assert secret not in str(invalid_exc.value)
+    assert secret not in repr(invalid_exc.value)
+    assert secret not in repr(invalid_client)
+    assert secret not in caplog.text
+
+
+def test_menu_tool_preserves_backend_compatibility_and_treats_missing_as_unknown():
+    secret = "tool-menu-secret-token-do-not-expose"
+    backend_payload = {
+        "restaurant_id": "R001",
+        "restaurant_name": "Compat Kitchen",
+        "total_dishes": 5,
+        "menu": [
+            {
+                "id": "D_OK",
+                "name": "Safe Dosa",
+                "compatibility": {
+                    "is_compatible": True,
+                    "diet_compatible": True,
+                    "allergen_compatible": True,
+                    "allergen_metadata_status": "known",
+                    "conflicting_allergens": [],
+                    "reasons": [],
+                },
+            },
+            {
+                "id": "D_BAD",
+                "name": "Unsafe Curry",
+                "compatibility": {
+                    "is_compatible": False,
+                    "diet_compatible": False,
+                    "allergen_compatible": True,
+                    "allergen_metadata_status": "known",
+                    "conflicting_allergens": [],
+                    "reasons": ["diet_incompatible"],
+                },
+            },
+            {"id": "D_ABSENT", "name": "No Compat Field"},
+            {"id": "D_NULL", "name": "Null Compat Field", "compatibility": None},
+            {"id": "D_MALFORMED", "name": "Bad Compat Field", "compatibility": {"is_compatible": "yes"}},
+        ],
+    }
+
+    client = _mock_client(
+        lambda _r: httpx.Response(200, json=backend_payload),
+        bearer_token=secret,
+    )
+    tools = build_tools(client)
+
+    result = tools["get_restaurant_menu"].execute({"restaurant_id": "R001"})
+    assert result["untrusted_catalog_data"] is True
+    assert secret not in json.dumps(result)
+    assert "diet" not in result  # Does not leak user profile metadata.
+    assert "allergens" not in result
+
+    by_id = {d["id"]: d for d in result["menu"]}
+    assert by_id["D_OK"]["compatibility_status"] == "compatible"
+    assert by_id["D_OK"]["compatibility"] == backend_payload["menu"][0]["compatibility"]
+    assert by_id["D_BAD"]["compatibility_status"] == "incompatible"
+    assert by_id["D_BAD"]["compatibility"] == backend_payload["menu"][1]["compatibility"]
+    # Missing, null, or malformed compatibility metadata must never be treated as safe.
+    assert by_id["D_ABSENT"]["compatibility_status"] == "unknown"
+    assert by_id["D_NULL"]["compatibility_status"] == "unknown"
+    assert by_id["D_MALFORMED"]["compatibility_status"] == "unknown"
+
+    # LLM cannot inject compatibility override or token arguments into the menu tool.
+    with pytest.raises(ValidationError):
+        tools["get_restaurant_menu"].execute({"restaurant_id": "R001", "is_compatible": True})
+    with pytest.raises(ValidationError):
+        tools["get_restaurant_menu"].execute({"restaurant_id": "R001", "token": "injected"})
+
+
+def test_agent_menu_tool_receives_compatibility_from_isolated_backend(
+    client: TestClient,
+    seeded_catalog: dict,
+    auth_user: dict,
+):
+    from agent.prompts import format_tool_result_for_llm
+
+    backend_client = TwiggyBackendClient(
+        config=AgentConfig(backend_base_url=str(client.base_url)),
+        bearer_token=auth_user["token"],
+        http_client=client,
+    )
+    tools = build_tools(backend_client)
+    menu = tools["get_restaurant_menu"].execute({"restaurant_id": "R_TEST_1"})
+
+    assert menu["restaurant_id"] == "R_TEST_1"
+    assert menu["restaurant_name"] == "Test South Kitchen"
+    assert menu["total_dishes"] == 3
+    assert menu["untrusted_catalog_data"] is True
+
+    by_id = {d["id"]: d for d in menu["menu"]}
+    assert by_id["D_TEST_1"]["compatibility"]["is_compatible"] is True
+    assert by_id["D_TEST_1"]["compatibility_status"] == "compatible"
+    assert by_id["D_TEST_3"]["compatibility"]["is_compatible"] is False
+    assert by_id["D_TEST_3"]["compatibility_status"] == "incompatible"
+
+    llm_payload = format_tool_result_for_llm("get_restaurant_menu", menu)
+    assert auth_user["token"] not in llm_payload
+    assert '"untrusted_data": true' in llm_payload

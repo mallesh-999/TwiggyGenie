@@ -159,7 +159,7 @@ class TwiggyBackendClient:
         return self._request(
             "GET",
             f"/api/restaurants/{encoded_id}/menu",
-            requires_auth=False,
+            requires_auth=True,
         )
 
     def search_dishes(

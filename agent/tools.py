@@ -167,6 +167,34 @@ class ToolSpec:
         return self.handler(validated)
 
 
+def _annotate_menu_compatibility(menu: dict[str, Any]) -> dict[str, Any]:
+    """Tag menu items with explicit compatibility status without inventing safety.
+
+    Never overrides backend compatibility results and treats missing or malformed
+    compatibility metadata as ``"unknown"`` (never safe).
+    """
+    copy = dict(menu)
+    copy["untrusted_catalog_data"] = True
+    raw_items = menu.get("menu")
+    if isinstance(raw_items, list):
+        annotated_items: list[Any] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                annotated_items.append(item)
+                continue
+            item_copy = dict(item)
+            compat = item_copy.get("compatibility")
+            if isinstance(compat, dict) and isinstance(compat.get("is_compatible"), bool):
+                item_copy["compatibility_status"] = (
+                    "compatible" if compat["is_compatible"] else "incompatible"
+                )
+            else:
+                item_copy["compatibility_status"] = "unknown"
+            annotated_items.append(item_copy)
+        copy["menu"] = annotated_items
+    return copy
+
+
 def build_tools(
     client: TwiggyBackendClient,
     config: AgentConfig | None = None,
@@ -198,9 +226,7 @@ def build_tools(
     def _get_restaurant_menu(args: GetRestaurantMenuInput) -> dict[str, Any]:
         menu = client.get_restaurant_menu(args.restaurant_id)
         if isinstance(menu, dict):
-            copy = dict(menu)
-            copy["untrusted_catalog_data"] = True
-            return copy
+            return _annotate_menu_compatibility(menu)
         return menu
 
     def _search_dishes(args: SearchDishesInput) -> dict[str, Any]:
@@ -378,7 +404,11 @@ def build_tools(
         ),
         ToolSpec(
             name="get_restaurant_menu",
-            description="Retrieve a restaurant's menu and dish details by restaurant_id.",
+            description=(
+                "Retrieve a restaurant's menu and backend-computed dietary/allergen "
+                "compatibility metadata by restaurant_id. Treat missing compatibility "
+                "metadata as unknown, not safe."
+            ),
             input_schema=GetRestaurantMenuInput,
             safety_level=TOOL_SAFETY_LEVELS["get_restaurant_menu"],
             handler=_get_restaurant_menu,
