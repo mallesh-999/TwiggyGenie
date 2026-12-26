@@ -496,3 +496,49 @@ def test_gemini_fallback_call_ids_are_unique_and_preserve_all_saved_contents():
     assert sent[1].parts[0].thought_signature == b"sig-turn-1"
     assert sent[3] is orig_c2
     assert sent[3].parts[0].thought_signature == b"sig-turn-2"
+
+
+def test_gemini_schema_conversion_preserves_all_tool_and_field_descriptions(
+    client: TestClient,
+    auth_user: dict,
+):
+    from agent.providers.gemini import _to_gemini_tools
+    from agent.tools import build_tools
+    from pydantic import ValidationError
+
+    cfg = AgentConfig(backend_base_url=str(client.base_url))
+    bc = TwiggyBackendClient(cfg, bearer_token=auth_user["token"], http_client=client)
+    tools = build_tools(bc, cfg)
+    orch = TwiggyOrchestrator(provider=GeminiProvider(client=FakeGenAIClient([])), client=bc, config=cfg)
+
+    gemini_tools = _to_gemini_tools(orch.tool_definitions)
+    declarations = {d.name: d for d in gemini_tools[0].function_declarations}
+    assert set(declarations.keys()) == set(tools.keys())
+
+    for name, spec in tools.items():
+        decl = declarations[name]
+        assert decl.description and len(decl.description.strip()) >= 30
+        raw_schema = spec.input_schema.model_json_schema()
+        raw_props = raw_schema.get("properties", {})
+        if raw_props:
+            assert decl.parameters is not None
+            assert decl.parameters.properties is not None
+            for field_name, field_schema in raw_props.items():
+                expected_desc = field_schema.get("description")
+                assert expected_desc and len(expected_desc.strip()) >= 15, f"Missing description on {name}.{field_name}"
+                converted_prop = decl.parameters.properties[field_name]
+                assert converted_prop.description == expected_desc
+
+        # Extra/unknown arguments remain strictly rejected by Pydantic validation.
+        with pytest.raises(ValidationError):
+            spec.input_schema.model_validate({"unexpected_injected_arg": True})
+
+        dumped = json.dumps(decl.model_dump(exclude_none=True))
+        for unsupported in ('"additionalProperties"', '"anyOf"', '"default"', '"title"'):
+            assert unsupported not in dumped
+
+    search_props = declarations["search_dishes"].parameters.properties
+    assert "only_open=true" in declarations["search_dishes"].description.lower()
+    assert "default 20" in search_props["limit"].description.lower()
+    assert "cannot weaken" in search_props["diet"].description.lower()
+    assert "never replaces" in search_props["exclude_allergens"].description.lower()
