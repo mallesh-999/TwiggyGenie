@@ -1,14 +1,24 @@
 
+import os
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-# Local SQLite database
+# Local SQLite database (overridable via TWIGGY_DATABASE_URL for isolated demos/tests)
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-DATABASE_URL = f"sqlite:///{BASE_DIR / 'twiggy.db'}"
+DATABASE_URL_ENV_VAR = "TWIGGY_DATABASE_URL"
+DEFAULT_DATABASE_URL = f"sqlite:///{BASE_DIR / 'twiggy.db'}"
+
+
+def resolve_database_url() -> str:
+    raw = os.getenv(DATABASE_URL_ENV_VAR, "").strip()
+    return raw or DEFAULT_DATABASE_URL
+
+
+DATABASE_URL = resolve_database_url()
 
 
 def enable_sqlite_foreign_keys(db_engine: Engine) -> None:

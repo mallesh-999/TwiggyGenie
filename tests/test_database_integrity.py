@@ -241,3 +241,33 @@ def test_sqlite_blocks_deleting_referenced_dish(
         ).scalar()
         assert dish_exists == 1
         assert item_exists == 1
+
+
+def test_database_url_env_override_and_default_preservation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+):
+    from app.database import (
+        DATABASE_URL_ENV_VAR,
+        DEFAULT_DATABASE_URL,
+        create_app_engine,
+        resolve_database_url,
+    )
+
+    # Unset and whitespace-only values preserve the exact existing default.
+    monkeypatch.delenv(DATABASE_URL_ENV_VAR, raising=False)
+    assert resolve_database_url() == DEFAULT_DATABASE_URL
+    monkeypatch.setenv(DATABASE_URL_ENV_VAR, "   ")
+    assert resolve_database_url() == DEFAULT_DATABASE_URL
+
+    # Explicit temporary SQLite URL overrides cleanly and enforces foreign keys.
+    temp_db_url = f"sqlite:///{tmp_path / 'isolated_demo.db'}"
+    monkeypatch.setenv(DATABASE_URL_ENV_VAR, temp_db_url)
+    assert resolve_database_url() == temp_db_url
+
+    temp_engine = create_app_engine(resolve_database_url())
+    try:
+        with temp_engine.connect() as conn:
+            assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+    finally:
+        temp_engine.dispose()

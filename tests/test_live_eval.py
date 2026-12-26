@@ -203,8 +203,8 @@ def test_cli_default_model_and_invalid_model_errors(
     out_path = tmp_path / "default_report.json"
     code = main(["--intents", "4", "--output", str(out_path)])
     assert code == 0
-    assert seen_models == ["gemini-2.5-flash"]
-    assert EvalReport.model_validate_json(out_path.read_text(encoding="utf-8")).model == "gemini-2.5-flash"
+    assert seen_models == ["gemini-3.5-flash-lite"]
+    assert EvalReport.model_validate_json(out_path.read_text(encoding="utf-8")).model == "gemini-3.5-flash-lite"
 
     # Empty / whitespace-only --model fails visibly with nonzero exit code.
     bad_code = main(["--model", "   ", "--intents", "4", "--output", str(tmp_path / "never.json")])
