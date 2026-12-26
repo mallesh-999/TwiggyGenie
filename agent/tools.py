@@ -181,7 +181,8 @@ class AddToCartInput(BaseModel):
     )
     quantity: int = Field(
         gt=0,
-        description="Positive integer quantity to add (>= 1).",
+        le=100,
+        description="Positive integer quantity to add (range 1..100).",
     )
 
     @field_validator("dish_id")
@@ -198,7 +199,8 @@ class UpdateCartItemInput(BaseModel):
     )
     quantity: int = Field(
         gt=0,
-        description="New positive integer quantity (>= 1). Use remove_cart_item to delete an item.",
+        le=100,
+        description="New positive integer quantity (range 1..100). Use remove_cart_item to delete an item.",
     )
 
     @field_validator("dish_id")

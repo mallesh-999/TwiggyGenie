@@ -73,7 +73,7 @@ def test_add_view_update_remove_cart_flow(
     assert after["total_price"] == 180
 
 
-@pytest.mark.parametrize("bad_quantity", [0, -1, -10])
+@pytest.mark.parametrize("bad_quantity", [0, -1, -10, 101, 10**18])
 def test_invalid_quantity_rejected_on_add_and_update(
     client: TestClient,
     seeded_catalog: dict,
@@ -81,7 +81,7 @@ def test_invalid_quantity_rejected_on_add_and_update(
     bad_quantity: int,
 ):
     headers = auth_user["headers"]
-    client.post("/api/cart/items?dish_id=D_TEST_1&quantity=1", headers=headers)
+    assert client.post("/api/cart/items?dish_id=D_TEST_1&quantity=1", headers=headers).status_code == 200
 
     add_res = client.post(
         f"/api/cart/items?dish_id=D_TEST_2&quantity={bad_quantity}",
@@ -92,10 +92,35 @@ def test_invalid_quantity_rejected_on_add_and_update(
         headers=headers,
     )
 
-    assert add_res.status_code == 400
-    assert add_res.json()["detail"] == "Quantity must be greater than zero"
-    assert upd_res.status_code == 400
-    assert upd_res.json()["detail"] == "Quantity must be greater than zero"
+    assert add_res.status_code == 422
+    assert upd_res.status_code == 422
+
+    # Invalid quantities must not mutate the existing cart.
+    cart = client.get("/api/cart/", headers=headers).json()
+    assert cart["total_items"] == 1
+    assert cart["items"][0]["dish_id"] == "D_TEST_1"
+    assert cart["items"][0]["quantity"] == 1
+
+
+def test_cart_quantity_boundaries_1_and_100_accepted(
+    client: TestClient,
+    seeded_catalog: dict,
+    auth_user: dict,
+):
+    headers = auth_user["headers"]
+    assert client.post("/api/cart/items?dish_id=D_TEST_1&quantity=1", headers=headers).status_code == 200
+    assert client.put("/api/cart/items/D_TEST_1?quantity=100", headers=headers).status_code == 200
+    assert client.get("/api/cart/", headers=headers).json()["items"][0]["quantity"] == 100
+
+    # Incrementing past 100 via POST is also rejected without mutating the cart.
+    overflow = client.post("/api/cart/items?dish_id=D_TEST_1&quantity=1", headers=headers)
+    assert overflow.status_code == 400
+    assert client.get("/api/cart/", headers=headers).json()["items"][0]["quantity"] == 100
+
+    # Reset and confirm adding 100 directly succeeds.
+    assert client.delete("/api/cart/items/D_TEST_1", headers=headers).status_code == 200
+    assert client.post("/api/cart/items?dish_id=D_TEST_1&quantity=100", headers=headers).status_code == 200
+    assert client.get("/api/cart/", headers=headers).json()["items"][0]["quantity"] == 100
 
 
 def test_nonexistent_dish_and_missing_cart_item(

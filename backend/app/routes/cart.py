@@ -1,4 +1,6 @@
-from fastapi import APIRouter, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -23,6 +25,8 @@ router = APIRouter(
     tags=["Cart"]
 )
 
+MAX_CART_QUANTITY = 100
+
 
 def _ensure_restaurant_open(db: Session, restaurant_id: str) -> None:
     """Verify the restaurant exists and is currently accepting orders."""
@@ -46,15 +50,10 @@ def _ensure_restaurant_open(db: Session, restaurant_id: str) -> None:
 @router.post("/items", response_model=CartAddResponse)
 def add_to_cart(
     dish_id: str,
-    quantity: int,
+    quantity: Annotated[int, Query(ge=1, le=MAX_CART_QUANTITY)],
     db: DBSession,
     current_user: CurrentUser
 ):
-    if quantity <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Quantity must be greater than zero"
-        )
 
     dish = db.query(Dish).filter(
         Dish.id == dish_id
@@ -96,6 +95,11 @@ def add_to_cart(
     ).first()
 
     if cart_item:
+        if cart_item.quantity + quantity > MAX_CART_QUANTITY:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Quantity cannot exceed {MAX_CART_QUANTITY}",
+            )
         cart_item.quantity += quantity
     else:
         cart_item = CartItem(
@@ -206,15 +210,10 @@ def remove_from_cart(
 @router.put("/items/{dish_id}", response_model=CartUpdateResponse)
 def update_cart_quantity(
     dish_id: str,
-    quantity: int,
+    quantity: Annotated[int, Query(ge=1, le=MAX_CART_QUANTITY)],
     db: DBSession,
     current_user: CurrentUser
 ):
-    if quantity <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Quantity must be greater than zero"
-        )
 
     cart_item = db.query(CartItem).filter(
         CartItem.user_id == current_user.id,
