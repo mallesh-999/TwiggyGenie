@@ -17,7 +17,11 @@ from agent.llm import (
     ToolCall,
     ToolDefinition,
 )
-from agent.prompts import SYSTEM_PROMPT, format_tool_result_for_llm
+from agent.prompts import (
+    SYSTEM_PROMPT,
+    format_system_prompt_with_profile,
+    format_tool_result_for_llm,
+)
 from agent.safety import (
     PendingCancelConfirmation,
     PendingConfirmation,
@@ -97,6 +101,55 @@ def _group_history_messages(messages: list[LLMMessage]) -> list[list[LLMMessage]
     return groups
 
 
+_SUPPORTED_DIETS: frozenset[str] = frozenset({"veg", "jain", "eggetarian", "nonveg"})
+_MAX_CITY_LENGTH = 64
+_MAX_ALLERGEN_LENGTH = 40
+_MAX_ALLERGENS_COUNT = 20
+
+
+def _sanitize_profile_string(value: Any, *, max_length: int) -> str | None:
+    """Accept only bounded single-line strings free of ASCII control characters."""
+    if not isinstance(value, str):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > max_length:
+        return None
+    return cleaned
+
+
+def _extract_safe_profile_context(raw: Any) -> dict[str, Any] | None:
+    """Extract only validated, non-secret allowlisted profile fields."""
+    if not isinstance(raw, dict):
+        return None
+    context: dict[str, Any] = {}
+    city = _sanitize_profile_string(raw.get("city"), max_length=_MAX_CITY_LENGTH)
+    if city is not None:
+        context["city"] = city
+
+    diet = _sanitize_profile_string(raw.get("diet"), max_length=32)
+    if diet is not None and diet.lower() in _SUPPORTED_DIETS:
+        context["diet"] = diet.lower()
+
+    allergens = raw.get("allergens")
+    if isinstance(allergens, list):
+        valid_allergens: list[str] = []
+        for item in allergens:
+            if len(valid_allergens) >= _MAX_ALLERGENS_COUNT:
+                break
+            cleaned_allergen = _sanitize_profile_string(item, max_length=_MAX_ALLERGEN_LENGTH)
+            if cleaned_allergen is not None:
+                valid_allergens.append(cleaned_allergen)
+        if not allergens or valid_allergens:
+            context["allergens"] = valid_allergens
+
+    raw_budget = raw["budget"] if "budget" in raw else raw.get("default_budget")
+    if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) and raw_budget >= 0:
+        context["budget"] = raw_budget
+    return context or None
+
+
 class TwiggyOrchestrator:
     """Orchestrates multi-turn tool calling with application-owned confirmation gates."""
 
@@ -120,6 +173,8 @@ class TwiggyOrchestrator:
             )
             for spec in self.tools.values()
         ]
+        self._base_system_prompt = system_prompt
+        self._user_profile_context: dict[str, Any] | None = None
         self._system_message = LLMMessage(role="system", content=system_prompt)
         self.history: list[LLMMessage] = [self._system_message]
 
@@ -139,6 +194,30 @@ class TwiggyOrchestrator:
     @property
     def pending_cancel(self) -> PendingCancelConfirmation | None:
         return self._pending_cancel
+
+    @property
+    def user_profile_context(self) -> dict[str, Any] | None:
+        if self._user_profile_context is None:
+            return None
+        copy = dict(self._user_profile_context)
+        if "allergens" in copy:
+            copy["allergens"] = list(copy["allergens"])
+        return copy
+
+    def _update_user_profile_context(self, raw_profile: Any) -> None:
+        extracted = _extract_safe_profile_context(raw_profile)
+        self._user_profile_context = extracted
+        self._system_message = LLMMessage(
+            role="system",
+            content=format_system_prompt_with_profile(
+                self._base_system_prompt,
+                self._user_profile_context,
+            ),
+        )
+        if self.history:
+            self.history[0] = self._system_message
+        else:
+            self.history = [self._system_message]
 
     def clear_pending_confirmations(self) -> None:
         self._pending_checkout = None
@@ -233,6 +312,12 @@ class TwiggyOrchestrator:
         if call.name in _CART_MUTATING_TOOLS:
             # Any cart modification immediately invalidates pending checkout confirmation.
             self._pending_checkout = None
+        elif (
+            call.name == "get_user_profile"
+            and isinstance(result, dict)
+            and result.get("status") not in ("backend_error", "invalid_arguments", "blocked")
+        ):
+            self._update_user_profile_context(result)
         elif call.name == "place_order" and isinstance(result, dict):
             if result.get("status") == SafetyLevel.CONFIRMATION_REQUIRED.value:
                 self._record_pending_checkout(result)
