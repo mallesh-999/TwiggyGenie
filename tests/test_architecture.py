@@ -20,6 +20,7 @@ def test_openapi_schema_contract():
     }
     assert paths == {
         "/": ["get"],
+        "/demo": ["get"],
         "/api/auth/me": ["get"],
         "/api/eval/token": ["post"],
         "/api/restaurants/": ["get"],
@@ -32,6 +33,9 @@ def test_openapi_schema_contract():
         "/api/orders/": ["get"],
         "/api/orders/{order_id}": ["get"],
         "/api/orders/{order_id}/cancel": ["patch"],
+        "/api/chat": ["post"],
+        "/api/chat/confirm": ["post"],
+        "/api/chat/cancel-confirm": ["post"],
     }
     assert DBSession is not None
     assert CurrentUser is not None

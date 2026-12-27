@@ -271,3 +271,32 @@ def test_database_url_env_override_and_default_preservation(
             assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
     finally:
         temp_engine.dispose()
+
+
+def test_normalize_database_url_handles_postgres_and_preserves_sqlite():
+    from app.database import normalize_database_url
+
+    assert (
+        normalize_database_url("postgres://user:pass@host:5432/db?sslmode=require")
+        == "postgresql+psycopg://user:pass@host:5432/db?sslmode=require"
+    )
+    assert (
+        normalize_database_url("postgresql://user:pass@host:5432/db")
+        == "postgresql+psycopg://user:pass@host:5432/db"
+    )
+    assert (
+        normalize_database_url("postgresql+psycopg://user:pass@host:5432/db")
+        == "postgresql+psycopg://user:pass@host:5432/db"
+    )
+    assert (
+        normalize_database_url("postgresql+psycopg2://user:pass@host:5432/db")
+        == "postgresql+psycopg2://user:pass@host:5432/db"
+    )
+    assert normalize_database_url("sqlite:///./temp.db") == "sqlite:///./temp.db"
+
+
+def test_vercel_entrypoint_exports_fastapi_app():
+    from api.index import app as vercel_app
+    from app.main import app as main_app
+
+    assert vercel_app is main_app

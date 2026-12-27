@@ -12,6 +12,7 @@ from app.main import app
 from app.models.cart import CartItem  # noqa: F401
 from app.models.dish import Dish
 from app.models.order import Order, OrderItem  # noqa: F401
+from app.models.agent_session import AgentSession  # noqa: F401
 from app.models.restaurant import Restaurant
 from app.models.user import User  # noqa: F401
 

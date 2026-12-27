@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import ValidationError
@@ -150,6 +151,122 @@ def _extract_safe_profile_context(raw: Any) -> dict[str, Any] | None:
     return context or None
 
 
+_HEX_SHA256_LEN = 64
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == _HEX_SHA256_LEN
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _serialize_pending_checkout(pending: PendingConfirmation | None) -> dict[str, Any] | None:
+    if pending is None or pending.consumed or pending.is_expired():
+        return None
+    expiry = pending.expires_at
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+    return {
+        "user_id": pending.user_id,
+        "cart_fingerprint": pending.cart_fingerprint,
+        "expected_total": pending.expected_total,
+        "requires_high_value_reconfirm": pending.requires_high_value_reconfirm,
+        "first_confirmed": pending.first_confirmed,
+        "high_value_confirmed": pending.high_value_confirmed,
+        "consumed": pending.consumed,
+        "expires_at": expiry.astimezone(timezone.utc).isoformat(),
+    }
+
+
+def _deserialize_pending_checkout(
+    raw: Any,
+    *,
+    expected_user_id: int,
+) -> PendingConfirmation | None:
+    if not isinstance(raw, dict):
+        return None
+    user_id = raw.get("user_id")
+    if isinstance(user_id, bool) or user_id != expected_user_id:
+        return None
+    fingerprint = raw.get("cart_fingerprint")
+    if not _is_sha256_hex(fingerprint):
+        return None
+    expected_total = raw.get("expected_total")
+    if isinstance(expected_total, bool) or not isinstance(expected_total, int) or expected_total < 0:
+        return None
+    raw_expiry = raw.get("expires_at")
+    if not isinstance(raw_expiry, str):
+        return None
+    try:
+        expires_at = datetime.fromisoformat(raw_expiry)
+    except ValueError:
+        return None
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    consumed = raw.get("consumed", False)
+    if not isinstance(consumed, bool) or consumed:
+        return None
+    req_hv = raw.get("requires_high_value_reconfirm", False)
+    first_ok = raw.get("first_confirmed", False)
+    hv_ok = raw.get("high_value_confirmed", False)
+    if not (isinstance(req_hv, bool) and isinstance(first_ok, bool) and isinstance(hv_ok, bool)):
+        return None
+    pending = PendingConfirmation(
+        user_id=user_id,
+        cart_fingerprint=fingerprint,
+        expected_total=expected_total,
+        requires_high_value_reconfirm=req_hv,
+        first_confirmed=first_ok,
+        high_value_confirmed=hv_ok,
+        consumed=False,
+        expires_at=expires_at.astimezone(timezone.utc),
+    )
+    return None if pending.is_expired() else pending
+
+
+def _serialize_pending_cancel(pending: PendingCancelConfirmation | None) -> dict[str, Any] | None:
+    if pending is None or pending.consumed:
+        return None
+    return {
+        "user_id": pending.user_id,
+        "order_id": pending.order_id,
+        "order_status": pending.order_status,
+        "confirmed": pending.confirmed,
+        "consumed": pending.consumed,
+    }
+
+
+def _deserialize_pending_cancel(
+    raw: Any,
+    *,
+    expected_user_id: int,
+) -> PendingCancelConfirmation | None:
+    if not isinstance(raw, dict):
+        return None
+    user_id = raw.get("user_id")
+    if isinstance(user_id, bool) or user_id != expected_user_id:
+        return None
+    order_id = raw.get("order_id")
+    if isinstance(order_id, bool) or not isinstance(order_id, int) or order_id <= 0:
+        return None
+    order_status = raw.get("order_status")
+    if not isinstance(order_status, str) or not order_status.strip():
+        return None
+    confirmed = raw.get("confirmed", False)
+    consumed = raw.get("consumed", False)
+    if not isinstance(confirmed, bool) or not isinstance(consumed, bool) or consumed:
+        return None
+    return PendingCancelConfirmation(
+        user_id=user_id,
+        order_id=order_id,
+        order_status=order_status.strip(),
+        confirmed=confirmed,
+        consumed=False,
+    )
+
+
 class TwiggyOrchestrator:
     """Orchestrates multi-turn tool calling with application-owned confirmation gates."""
 
@@ -222,6 +339,55 @@ class TwiggyOrchestrator:
     def clear_pending_confirmations(self) -> None:
         self._pending_checkout = None
         self._pending_cancel = None
+
+    def export_state(self) -> dict[str, Any]:
+        """Export bounded, secret-free state suitable for per-user DB persistence."""
+        return {
+            "history": [m.model_dump(mode="json") for m in self.history[1:]],
+            "profile_context": self.user_profile_context,
+            "pending_checkout": _serialize_pending_checkout(self._pending_checkout),
+            "pending_cancel": _serialize_pending_cancel(self._pending_cancel),
+        }
+
+    def restore_state(
+        self,
+        state: dict[str, Any] | None,
+        *,
+        expected_user_id: int,
+    ) -> None:
+        """Restore and strictly validate persisted state for one authenticated user."""
+        if not isinstance(state, dict):
+            return
+
+        # Always rebuild system message from trusted base prompt + validated profile.
+        self._update_user_profile_context(state.get("profile_context"))
+
+        parsed_messages: list[LLMMessage] = []
+        raw_history = state.get("history")
+        if isinstance(raw_history, list):
+            for entry in raw_history:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    msg = LLMMessage.model_validate(entry)
+                except ValidationError:
+                    continue
+                if msg.role == "system":
+                    # Never allow persisted data to inject or replace the system prompt.
+                    continue
+                parsed_messages.append(msg)
+
+        self.history = [self._system_message, *parsed_messages]
+        self._trim_history()
+
+        self._pending_checkout = _deserialize_pending_checkout(
+            state.get("pending_checkout"),
+            expected_user_id=expected_user_id,
+        )
+        self._pending_cancel = _deserialize_pending_cancel(
+            state.get("pending_cancel"),
+            expected_user_id=expected_user_id,
+        )
 
     def _append_message(self, message: LLMMessage) -> None:
         self.history.append(message)

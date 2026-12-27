@@ -13,9 +13,19 @@ DATABASE_URL_ENV_VAR = "TWIGGY_DATABASE_URL"
 DEFAULT_DATABASE_URL = f"sqlite:///{BASE_DIR / 'twiggy.db'}"
 
 
+def normalize_database_url(raw_url: str) -> str:
+    """Normalize Heroku/Neon-style Postgres URLs to SQLAlchemy's psycopg v3 dialect."""
+    cleaned = raw_url.strip()
+    if cleaned.startswith("postgres://"):
+        return "postgresql+psycopg://" + cleaned[len("postgres://"):]
+    if cleaned.startswith("postgresql://"):
+        return "postgresql+psycopg://" + cleaned[len("postgresql://"):]
+    return cleaned
+
+
 def resolve_database_url() -> str:
     raw = os.getenv(DATABASE_URL_ENV_VAR, "").strip()
-    return raw or DEFAULT_DATABASE_URL
+    return normalize_database_url(raw) if raw else DEFAULT_DATABASE_URL
 
 
 DATABASE_URL = resolve_database_url()
@@ -42,7 +52,11 @@ def create_app_engine(database_url: str) -> Engine:
         if database_url.startswith("sqlite")
         else {}
     )
-    db_engine = create_engine(database_url, connect_args=connect_args)
+    db_engine = create_engine(
+        database_url,
+        connect_args=connect_args,
+        pool_pre_ping=True,
+    )
     enable_sqlite_foreign_keys(db_engine)
     return db_engine
 
