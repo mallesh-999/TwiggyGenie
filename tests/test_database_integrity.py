@@ -300,3 +300,45 @@ def test_vercel_entrypoint_exports_fastapi_app():
     from app.main import app as main_app
 
     assert vercel_app is main_app
+
+
+def test_postgres_engine_uses_null_pool_and_disables_prepared_statements(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from sqlalchemy.pool import NullPool
+    import app.database as db_mod
+
+    captured: list[tuple[str, dict]] = []
+    fake_engine = object()
+
+    def fake_create_engine(url: str, **kwargs):
+        captured.append((url, kwargs))
+        return fake_engine
+
+    monkeypatch.setattr(db_mod, "create_engine", fake_create_engine)
+    monkeypatch.setattr(db_mod, "enable_sqlite_foreign_keys", lambda _e: None)
+
+    # Transaction Pooler / bare postgres:// URL normalized and configured with NullPool + prepare_threshold=None.
+    result = db_mod.create_app_engine("postgres://user:pass@pooler.example.com:6543/postgres")
+    assert result is fake_engine
+    url, kwargs = captured[-1]
+    assert url.startswith("postgresql+psycopg://")
+    assert kwargs["poolclass"] is NullPool
+    assert kwargs["connect_args"] == {"prepare_threshold": None}
+    assert kwargs["pool_pre_ping"] is True
+
+    # Session Pooler (port 5432) works identically.
+    db_mod.create_app_engine("postgresql+psycopg://user:pass@pooler.example.com:5432/postgres")
+    url_sess, kwargs_sess = captured[-1]
+    assert url_sess.startswith("postgresql+psycopg://")
+    assert kwargs_sess["poolclass"] is NullPool
+    assert kwargs_sess["connect_args"] == {"prepare_threshold": None}
+    assert kwargs_sess["pool_pre_ping"] is True
+
+    # SQLite configuration remains unchanged (no NullPool, check_same_thread=False).
+    db_mod.create_app_engine("sqlite:///./local_check.db")
+    url_sq, kwargs_sq = captured[-1]
+    assert url_sq == "sqlite:///./local_check.db"
+    assert "poolclass" not in kwargs_sq
+    assert kwargs_sq["connect_args"] == {"check_same_thread": False}
+    assert kwargs_sq["pool_pre_ping"] is True

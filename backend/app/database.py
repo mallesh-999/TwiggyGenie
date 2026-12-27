@@ -5,6 +5,7 @@ from pathlib import Path
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy.pool import NullPool
 
 # Local SQLite database (overridable via TWIGGY_DATABASE_URL for isolated demos/tests)
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -46,17 +47,22 @@ def enable_sqlite_foreign_keys(db_engine: Engine) -> None:
 
 
 def create_app_engine(database_url: str) -> Engine:
-    """Create a SQLAlchemy engine with dialect-appropriate defaults."""
-    connect_args = (
-        {"check_same_thread": False}
-        if database_url.startswith("sqlite")
-        else {}
-    )
-    db_engine = create_engine(
-        database_url,
-        connect_args=connect_args,
-        pool_pre_ping=True,
-    )
+    """Create a SQLAlchemy engine with dialect-appropriate serverless defaults.
+
+    - SQLite: ``check_same_thread=False`` and ``PRAGMA foreign_keys=ON``.
+    - PostgreSQL (psycopg 3): ``NullPool`` and ``prepare_threshold=None`` for
+      compatibility with Supabase Transaction Pooler (and Session Pooler).
+    """
+    normalized_url = normalize_database_url(database_url)
+    engine_kwargs: dict[str, object] = {"pool_pre_ping": True}
+
+    if normalized_url.startswith("sqlite"):
+        engine_kwargs["connect_args"] = {"check_same_thread": False}
+    elif normalized_url.startswith("postgresql"):
+        engine_kwargs["connect_args"] = {"prepare_threshold": None}
+        engine_kwargs["poolclass"] = NullPool
+
+    db_engine = create_engine(normalized_url, **engine_kwargs)
     enable_sqlite_foreign_keys(db_engine)
     return db_engine
 
