@@ -446,6 +446,8 @@
         let res;
         try {
           res = await fetch(path, { method: options.method || "GET", headers, body: options.body });
+          console.log("STATUS:", res.status);
+console.log("BODY:", await res.clone().text());
         } catch (_err) {
           throw { status: 0, detail: "Network error: unable to reach the server." };
         }
