@@ -80,7 +80,10 @@ def test_cart_update_and_remove_rollback_on_db_error(
     assert persisted.quantity == 2
 
 
-def test_create_user_token_rollback_on_db_error(db_session: Session):
+def test_create_user_token_rollback_on_db_error(
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+):
     original_commit = db_session.commit
 
     def fail_commit():
@@ -88,14 +91,22 @@ def test_create_user_token_rollback_on_db_error(db_session: Session):
 
     db_session.commit = fail_commit
     try:
-        with pytest.raises(HTTPException) as exc_info:
-            create_user_token(
-                profile=UserProfile(city="Bengaluru", diet="veg", allergens=[], budget=500),
-                db=db_session,
-            )
+        with caplog.at_level("ERROR", logger="app.routes.evaluation"):
+            with pytest.raises(HTTPException) as exc_info:
+                create_user_token(
+                    profile=UserProfile(city="Bengaluru", diet="veg", allergens=[], budget=500),
+                    db=db_session,
+                )
     finally:
         db_session.commit = original_commit
 
     assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Failed to create user token due to a database error"
     assert "sensitive sql" not in exc_info.value.detail.lower()
     assert db_session.query(User).count() == 0
+    assert any(
+        rec.name == "app.routes.evaluation"
+        and "Database error while creating user token" in rec.message
+        and rec.exc_info is not None
+        for rec in caplog.records
+    )

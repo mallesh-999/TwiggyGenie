@@ -1,4 +1,6 @@
 
+import logging
+
 from fastapi import APIRouter, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -7,6 +9,8 @@ from app.dependencies import DBSession
 from app.models.user import User
 from app.schemas.user import UserProfile
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/eval",
@@ -36,6 +40,7 @@ def create_user_token(
         db.refresh(user)
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception("Database error while creating user token")
         raise HTTPException(
             status_code=500,
             detail="Failed to create user token due to a database error"
