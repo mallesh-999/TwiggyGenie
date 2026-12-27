@@ -2,7 +2,9 @@
 
 An agentic food-ordering assistant built with **FastAPI**, **SQLAlchemy**, **SQLite**, **Pydantic v2**, and **Google Gemini**. TwiggyGenie pairs a hardened REST backend (restaurant/dish discovery, server-side dietary & allergen enforcement, cart consistency, and transactional orders) with a provider-independent LLM orchestrator, application-owned confirmation gates, an interactive CLI, and both deterministic and controlled live evaluation harnesses.
 
-> **Project status:** Backend APIs, agent orchestration, security controls, CLI, and evaluation frameworks are implemented and verified with **272 passing automated tests** (22 test modules using mocked LLM responses and isolated temporary SQLite databases). No frontend or real payment processing is implemented yet.
+> **Project status:** Backend APIs, agent orchestration, security controls, CLI, and evaluation frameworks are implemented and verified with **272 passing automated tests** (mocked LLM / isolated temporary SQLite databases) plus a **10/10 controlled live Gemini smoke test** (`gemini-3.5-flash-lite`, disposable DB, 0 orders created). No frontend or real payment processing is implemented yet.
+>
+> **Quick links:** [Submission Overview (SUBMISSION.md)](SUBMISSION.md) · [5–7 Minute Demo Guide (DEMO.md)](DEMO.md)
 
 ---
 
