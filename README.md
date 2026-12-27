@@ -1,278 +1,311 @@
 # TwiggyGenie
 
-An agentic food-ordering assistant built with **FastAPI**, **SQLAlchemy**, **SQLite**, **Pydantic v2**, and **Google Gemini**. TwiggyGenie pairs a hardened REST backend (restaurant/dish discovery, server-side dietary & allergen enforcement, cart consistency, and transactional orders) with a provider-independent LLM orchestrator, application-owned confirmation gates, an interactive CLI, and both deterministic and controlled live evaluation harnesses.
+An **agentic food-ordering assistant** built with **FastAPI**, **SQLAlchemy**, **Pydantic v2**, and **Google Gemini** (`gemini-3.5-flash-lite`). TwiggyGenie pairs natural-language multi-turn tool calling with strict **server-side dietary/allergen enforcement**, **untrusted-data isolation**, **single-use cart-bound confirmation gates**, and **serverless-safe persistent chat sessions**.
 
-> **Project status:** Backend APIs, agent orchestration, security controls, CLI, and evaluation frameworks are implemented and verified with **272 passing automated tests** (mocked LLM / isolated temporary SQLite databases) plus a **10/10 controlled live Gemini smoke test** (`gemini-3.5-flash-lite`, disposable DB, 0 orders created). No frontend or real payment processing is implemented yet.
->
-> **Quick links:** [Submission Overview (SUBMISSION.md)](SUBMISSION.md) · [5–7 Minute Demo Guide (DEMO.md)](DEMO.md)
+> **Simulated Demo Disclosure:** All orders placed through TwiggyGenie are **simulated demo records** persisted in the database. No real payment gateway, financial transaction, or physical delivery service is integrated.
 
 ---
 
-## Key Features
+## Status & Live Links
 
-### Restaurant, Menu & Dish Discovery
-- **Restaurant name search & filtering (`GET /api/restaurants/`)** — Case-insensitive partial name matching (`query`, max 100 chars), city, cuisine, and open/closed filters combined with AND semantics and deterministic ordering (`rating DESC, name ASC, id ASC`).
-- **Authenticated menu retrieval & compatibility (`GET /api/restaurants/{restaurant_id}/menu`)** — Sends the user's bearer token so the backend returns structured `compatibility` metadata (`is_compatible`, `diet_compatible`, `allergen_compatible`, `allergen_metadata_status`, `conflicting_allergens`, `reasons`). Missing or malformed compatibility metadata is treated as `"unknown"` (never assumed safe).
-- **Dish search with authoritative dietary/allergen enforcement (`GET /api/dishes/search`)** — Supports free-text query, city, restaurant ID, price, spice range (`0..5`), preparation time, open-only toggle, dietary restriction (`veg`, `jain`, `eggetarian`, `nonveg`), and allergen exclusions (normalizing aliases such as `peanuts → peanut`, `tree nuts → tree_nut`, `eggs → egg`). Callers cannot weaken the user's stored profile restrictions.
+| Resource | URL |
+| --- | --- |
+| **Live Web Demo** | https://twiggygenie-nu.vercel.app/demo |
+| **API Root** | https://twiggygenie-nu.vercel.app/ |
+| **Interactive Swagger Docs** | https://twiggygenie-nu.vercel.app/docs |
+| **GitHub Repository** | https://github.com/mallesh-999/TwiggyGenie |
 
-### Cart, Checkout & Order Management
-- **Consistent shopping cart** — User-isolated CRUD, single-restaurant enforcement, open-restaurant validation on add and update, `INNER JOIN` cart view (no N+1 queries), DB-level `UNIQUE(user_id, dish_id)`, **server-side dietary & allergen enforcement** on `POST /api/cart/items`, and **`1..100` quantity bounds** enforced at both the agent tool schema and FastAPI API boundary (including cumulative `POST` increments).
-- **Transactional checkout & confirmation gates** — Atomic order creation with optional `expected_total` TOCTOU precondition, DB-derived prices, dish-name/price snapshots, cart clearing only on commit, and full rollback on failure. Checkout and cancellation are gated by single-use, TTL-expiring, application-owned `PendingConfirmation` / `PendingCancelConfirmation` objects bound to SHA-256 fingerprints of authoritative backend state:
-  - Standard order confirmation requires exact `YES` in the CLI.
-  - High-value orders strictly above **`₹2,000`** require a second independent `CONFIRM` bound to the same cart fingerprint.
-- **Order history, details & eligible cancellation** — Newest-first paginated order list (`GET /api/orders/`), snapshot-preserving order detail (`GET /api/orders/{order_id}`), and customer cancellation (`PATCH /api/orders/{order_id}/cancel`) restricted to user-owned `pending` orders (`409` otherwise).
-
-### Agent Intelligence, Safety & Reliability
-- **Provider-independent orchestrator (`agent/orchestrator.py`)** — Manages multi-turn conversation loops, 12 Pydantic-validated tools (`extra="forbid"`; token issuance `POST /api/eval/token` is excluded), atomic tool-call/response history grouping, pre-execution `max_tool_calls_per_turn` guards, and structured `ProviderFailure` diagnostics on malformed model responses.
-- **Google Gemini adapter (`agent/providers/gemini.py`)** — Official `google-genai` SDK integration with OpenAPI schema conversion (preserving `Field(description=...)` metadata while stripping unsupported JSON Schema keywords), unique monotonic fallback call IDs, thought-signature preservation, bounded `{429, 503}` retries with exponential backoff and jitter, and credential redaction.
-- **Pinned profile context (`agent/orchestrator.py`, `agent/prompts.py`)** — Extracts only validated, non-secret profile fields (`city`, `diet`, `allergens`, `budget`) from successful `get_user_profile` responses, rejecting control characters and unsupported diet values. Fresh responses unconditionally replace or clear stale context, and the JSON block is pinned in the system prompt so restrictions survive history trimming.
-- **Untrusted database content framing** — Catalog, cart, and order tool outputs (`search_restaurants`, `get_restaurant_menu`, `search_dishes`, `add_to_cart`, `view_cart`, `list_orders`, `get_order_details`, and nested `place_order.cart`) are wrapped once in an explicit `{"untrusted_data": true, ...}` envelope instructing the model never to treat DB text as instructions.
-- **Hardened authentication** — 256-bit random bearer tokens (`secrets.token_urlsafe(32)`), stored strictly as SHA-256 hex digests, verified with `hmac.compare_digest()`, with configurable expiry (`TWIGGY_TOKEN_TTL_SECONDS`).
+- `GET /` returns a welcome JSON response: `{"message": "Welcome to Twiggy Genie API!"}`.
+- The interactive browser demo interface is served at **`/demo`** from `frontend/index.html`.
+- Production hosting runs on **Vercel** (`Python 3.12`) backed by managed **Supabase PostgreSQL**. Local development continues to work seamlessly with **SQLite**.
 
 ---
 
-## Architecture
+## Key Capabilities
 
-Request flow: **User → CLI / Evaluator → `TwiggyOrchestrator` → LLM Provider (`GeminiProvider`) / Validated Tools → `TwiggyBackendClient` → FastAPI Backend → SQLite**.
+- **Restaurant Discovery & Name Search** — Filter by case-insensitive partial restaurant name (`query`, max 100 chars), `city`, `cuisine`, and `is_open` with deterministic ordering (`rating DESC, name ASC, id ASC`).
+- **Authenticated Menu Compatibility** — `GET /api/restaurants/{restaurant_id}/menu` returns structured per-dish `compatibility` metadata (`is_compatible`, `diet_compatible`, `allergen_compatible`, `allergen_metadata_status`, `conflicting_allergens`, `reasons`) when authenticated.
+- **Server-Side Dietary & Allergen Enforcement** — User profiles store `city`, `diet` (`veg`, `jain`, `eggetarian`, `nonveg`), `allergens`, and `budget`. Both `GET /api/dishes/search` and `POST /api/cart/items` enforce stored restrictions server-side — even if the LLM or an API client bypasses prompts.
+- **User-Isolated Cart & Transactional Checkout** — Single-restaurant cart enforcement, open-restaurant checks, `1..100` quantity bounds on tool schemas and API routes (including cumulative `POST` increments), `UNIQUE(user_id, dish_id)`, and atomic checkout with optional `expected_total` precondition and price/name snapshots.
+- **Application-Owned Confirmation Gates** — Checkout and cancellation require explicit human confirmation bound to `user_id` and (for checkout) a SHA-256 cart fingerprint. Orders **strictly above ₹2,000** require an independent **second confirmation**.
+- **Prompt-Injection Resistance** — Untrusted database text across restaurant, menu, dish, cart, and order responses is wrapped in explicit untrusted-data envelopes, and pinned profile values are framed strictly as untrusted JSON data.
+- **Hardened Token Authentication** — Cryptographically random bearer tokens stored solely as SHA-256 hashes, verified via `hmac.compare_digest()`, with configurable UTC expiration (`TWIGGY_TOKEN_TTL_SECONDS`).
+- **Serverless-Safe Persistent Web Sessions** — The `agent_sessions` table persists bounded conversation history, allowlisted profile context, and pending checkout/cancellation confirmations keyed strictly by authenticated `user_id`.
+- **Interactive Web Demo & CLI** — A browser UI at `/demo` for session setup, natural-language chat, quick-prompt chips (find restaurants, safe dishes, view cart, order history), live cart summary, and explicit confirmation buttons — plus a local interactive CLI (`agent/cli.py`).
+
+---
+
+## Architecture Overview
+
+TwiggyGenie keeps conversational orchestration separate from authoritative policy enforcement. The LLM proposes structured tool calls; the FastAPI backend owns all catalog queries, dietary/allergen checks, cart math, transactions, and confirmation verification.
 
 ```mermaid
-flowchart LR
-    User["User (CLI / Evaluator)"] --> Entry["agent/cli.py or Eval Runners"]
-    Entry --> Orch["TwiggyOrchestrator\n(agent/orchestrator.py)"]
-    Orch <--> LLM["LLMProvider Interface\n(agent/llm.py)"]
-    LLM <--> Gemini["GeminiProvider\n(agent/providers/gemini.py)"]
-    Orch --> Safety["Confirmation Gates\n(agent/safety.py)"]
-    Orch --> Tools["12 Validated Tools\n(agent/tools.py)"]
-    Tools --> Client["TwiggyBackendClient\n(agent/client.py)"]
-    Safety -. "human YES / CONFIRM only" .-> Client
-    Client --> API["FastAPI Backend\n(backend/app/main.py)"]
-    API --> DB[("SQLite\nbackend/twiggy.db or\nTWIGGY_DATABASE_URL")]
+flowchart TD
+    UI["Web Demo (/demo) or CLI (agent/cli.py)"] -->|"HTTPS + Bearer Token"| API["FastAPI App (backend/app/main.py)"]
+    API -->|"POST /api/chat, /confirm, /cancel-confirm"| ORCH["TwiggyOrchestrator (agent/orchestrator.py)"]
+    ORCH <-->|"Persist/restore by user_id"| SESS["agent_sessions Table"]
+    ORCH <-->|"Abstract LLMProvider"| GEM["GeminiProvider (gemini-3.5-flash-lite)"]
+    ORCH -->|"Validate (extra=forbid) & wrap untrusted data"| TOOLS["12 Controlled Tools (agent/tools.py)"]
+    TOOLS -->|"PendingConfirmation / PendingCancelConfirmation"| SAFETY["Safety Policy (agent/safety.py)"]
+    TOOLS -->|"TwiggyBackendClient (in-memory token)"| ROUTES["REST Routes (restaurants, dishes, cart, orders)"]
+    ROUTES -->|"Auth, diet/allergen, cart & tx checks"| DB[("SQLite (local) / Supabase PostgreSQL (prod)")]
 ```
 
-### Repository Structure
+---
+
+## Technology Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Backend API** | Python 3.12+, FastAPI, Uvicorn, Pydantic v2 |
+| **Persistence & ORM** | SQLAlchemy (`NullPool` + `prepare_threshold=None` for PostgreSQL; `PRAGMA foreign_keys=ON` for SQLite), `psycopg[binary]` v3 |
+| **Agent & LLM** | Google Gen AI SDK (`google-genai`), `gemini-3.5-flash-lite` (default), `httpx`, `python-dotenv`, provider-independent `LLMProvider` |
+| **Frontend** | Vanilla HTML/CSS/JS single-page interface (`frontend/index.html`) |
+| **Deployment** | Vercel Python runtime (`api/index.py`, `vercel.json`) + Supabase PostgreSQL |
+| **Testing & Eval** | `pytest`, FastAPI `TestClient`, isolated temporary SQLite DBs, mocked providers, controlled live Gemini eval runners |
+
+---
+
+## Main Repository Structure
 
 ```text
 TwiggyGenie/
-├── README.md
-├── .env.example                       # Safe template (copy to .env; never commit .env)
-├── .gitignore                         # Excludes .env, *.db, caches, IDE files, live eval reports
-├── pytest.ini                         # testpaths = tests, pythonpath = backend
-├── dataset/                           # Supplied catalog & evaluation dataset
-├── frontend/                          # Placeholder (not yet implemented)
+├── api/
+│   └── index.py                     # Vercel serverless ASGI entrypoint exporting FastAPI app
 ├── agent/
-│   ├── requirements.txt               # google-genai, httpx, pydantic, python-dotenv
-│   ├── config.py                      # AgentConfig + .env loader
-│   ├── client.py                      # Authenticated HTTP client (tokens kept in memory)
-│   ├── tools.py                       # 12 Pydantic-validated backend tools
-│   ├── safety.py                      # Cart/order fingerprinting & PendingConfirmation state
-│   ├── prompts.py                     # System prompt, profile framing & untrusted wrapping
-│   ├── llm.py                         # Provider-independent LLMProvider interface
-│   ├── orchestrator.py                # Multi-turn loop, atomic history & pinned profile
-│   ├── providers/gemini.py            # Google Gemini adapter (retries, thought signatures)
-│   ├── cli.py                         # Interactive terminal chat (--model, preflight, summaries)
-│   ├── eval_runner.py                 # Single-turn intent evaluator (40 intents)
-│   ├── multi_turn_eval.py             # Deterministic multi-turn evaluator (10 scenarios)
-│   ├── live_eval.py                   # Controlled live Gemini single-turn evaluator
-│   └── live_multi_turn_eval.py        # Controlled live Gemini multi-turn evaluator (5 scenarios)
+│   ├── cli.py                       # Interactive CLI chat with preflight & confirmation prompts
+│   ├── client.py                    # Authenticated HTTP client (token kept strictly in memory)
+│   ├── config.py                    # Environment-driven AgentConfig + .env loader
+│   ├── eval_runner.py               # Single-turn evaluation runner (40 intents)
+│   ├── live_eval.py                 # Controlled live Gemini evaluation harness
+│   ├── live_multi_turn_eval.py      # Controlled live multi-turn Gemini evaluation harness
+│   ├── llm.py                       # Provider-independent LLM interface & data models
+│   ├── multi_turn_eval.py           # Deterministic multi-turn evaluation framework
+│   ├── orchestrator.py              # History grouping, profile pinning & tool-call loop
+│   ├── prompts.py                   # System prompt & untrusted-data framing instructions
+│   ├── safety.py                    # Fingerprinting, PendingConfirmation & cancel guards
+│   ├── tools.py                     # 12 strict Pydantic-validated backend tools
+│   └── providers/
+│       └── gemini.py                # Google Gemini adapter (schemas, retries, redaction)
 ├── backend/
-│   ├── requirements.txt               # fastapi, uvicorn[standard], sqlalchemy, pydantic, pytest, httpx
-│   ├── create_tables.py               # Creates tables for fresh DBs
-│   ├── import_dataset.py              # Seeds restaurants.json & dishes.json
-│   ├── verify_database.py             # Row count & sample record check
-│   ├── migrations/
-│   │   ├── add_cart_user_dish_unique.py   # Legacy single-purpose cart migration
-│   │   └── migrate_auth_and_cart.py       # Unified backup-first safe migration
-│   └── app/
-│       ├── main.py                    # FastAPI app, /, /api/auth/me, router registration
-│       ├── database.py                # TWIGGY_DATABASE_URL override, SQLite FK pragma, get_db
-│       ├── auth.py                    # Token generation, SHA-256 hashing, TTL expiry
-│       ├── dependencies.py            # DBSession, CurrentUser, OptionalCurrentUser aliases
-│       ├── models/                    # SQLAlchemy models (user, restaurant, dish, cart, order)
-│       ├── schemas/                   # Pydantic v2 schemas (user, restaurant, dish, cart, order)
-│       ├── routes/                    # evaluation, restaurants, dishes, cart, orders
-│       └── services/                  # order_service.py, search.py
-└── tests/                             # 22 modules, 272 tests (isolated tmp_path SQLite DBs)
+│   ├── app/
+│   │   ├── main.py                  # FastAPI app, /api/auth/me, /demo, and router registration
+│   │   ├── auth.py                  # Token generation, SHA-256 hashing & TTL verification
+│   │   ├── database.py              # DB URL normalization, engine pooling & session factory
+│   │   ├── dependencies.py          # Auth & database FastAPI dependencies
+│   │   ├── models/                  # user, restaurant, dish, cart, order, agent_session
+│   │   ├── routes/                  # restaurants, dishes, cart, orders, evaluation, chat
+│   │   ├── schemas/                 # Pydantic v2 request/response schemas
+│   │   └── services/                # search, order_service, session_service
+│   ├── create_tables.py             # Schema initializer (Base.metadata.create_all)
+│   └── import_dataset.py            # Dataset importer with dual-table safety guard
+├── dataset/                         # 120 restaurants, 3,000 dishes, 40 eval intents
+├── frontend/
+│   └── index.html                   # Single-page demo UI served at GET /demo
+├── tests/                           # 28 pytest modules (unit, API, safety, E2E, eval)
+├── .env.example                     # Safe environment variable template
+├── pytest.ini                       # Pytest configuration (testpaths=tests, pythonpath=backend)
+├── requirements.txt                 # Root deployment dependencies for Vercel
+├── vercel.json                      # Vercel function config (maxDuration: 60, includeFiles)
+├── DEMO.md                          # Guided 5–7 minute demo walkthrough
+├── PRESENTATION.md                  # Technical pitch, slide notes & evaluator Q&A
+└── SUBMISSION.md                    # Concise project submission summary
 ```
 
 ---
 
-## Setup
+## Local Setup (Windows PowerShell)
 
-### 1. Prerequisites
-- Python 3.12+
-- A Google Gemini API key (only needed for live CLI chat and optional live evaluations; **not** required for `pytest`).
-
-### 2. Virtual environment & dependencies (Windows PowerShell)
 ```powershell
+# 1. Clone the repository
+git clone https://github.com/mallesh-999/TwiggyGenie.git
+cd TwiggyGenie
+
+# 2. Create and activate a virtual environment
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-pip install -r backend\requirements.txt
-pip install -r agent\requirements.txt
-```
+# 3. Install dependencies
+pip install -r requirements.txt
 
-### 3. Environment configuration
-Copy `.env.example` to `.env` in the repository root and fill in your local values (never commit `.env` or real secrets):
-```powershell
+# 4. Copy the environment template (never commit .env)
 Copy-Item .env.example .env
 ```
 
-| Variable | Default | Used By | Description |
-| --- | --- | --- | --- |
-| `GEMINI_API_KEY` | *(required for live)* | Agent / Gemini | Google Gemini API key (loaded from env or `.env`; never logged). |
-| `TWIGGY_GEMINI_MODEL` | `gemini-3.5-flash-lite` | Agent / Gemini | Default Gemini model (overridable via `--model` on CLI and eval runners). |
-| `TWIGGY_BACKEND_URL` | `http://127.0.0.1:8000` | Agent Client | Base URL of the running FastAPI backend. |
-| `TWIGGY_REQUEST_TIMEOUT_SECONDS` | `10.0` | Agent Client | HTTP request timeout in seconds (`> 0`). |
-| `TWIGGY_HIGH_VALUE_THRESHOLD` | `2000` | Agent Safety | Orders strictly above this amount (`₹`) require a second confirmation. |
-| `TWIGGY_MAX_TOOL_CALLS_PER_TURN` | `8` | Orchestrator | Upper bound on tool calls per user message (`> 0`). |
-| `TWIGGY_MAX_HISTORY_MESSAGES` | `40` | Orchestrator | Max retained conversation messages (`>= 2`). |
-| `TWIGGY_TOKEN_TTL_SECONDS` | `86400` | Backend | Bearer token lifetime in seconds (`0` disables expiry). |
-| `TWIGGY_BEARER_TOKEN` | *(required for CLI)* | `agent/cli.py` | Development bearer token for CLI authentication. |
-| `TWIGGY_DATABASE_URL` | *(optional)* | Backend | SQLAlchemy DB URL override. Defaults to `sqlite:///backend/twiggy.db` when unset or blank. |
-
-### 4. Initialize a fresh database
-```powershell
-cd backend
-python create_tables.py
-python import_dataset.py
-python verify_database.py
-cd ..
-```
-
-*(For older databases missing `users.token_expires_at`, SHA-256 hashed tokens, or `uq_cart_user_dish`, run `python migrations/migrate_auth_and_cart.py --db-path twiggy.db` from `backend/`.)*
+Add your Gemini API key to `.env` before running the live CLI or chat endpoint.
 
 ---
 
-## Running the Application
+## Environment Variables
 
-### 1. Start the backend server
+Placeholders only — never commit real keys, tokens, or connection URLs.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | *(required for live LLM)* | Google Gemini API key read by `GeminiProvider`. |
+| `TWIGGY_GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model identifier (overridable via CLI `--model`). |
+| `TWIGGY_DATABASE_URL` | `sqlite:///backend/twiggy.db` | Optional database override. Supports SQLite paths and `postgres://` / `postgresql://` URLs (normalized to `postgresql+psycopg://`). |
+| `TWIGGY_BACKEND_URL` | `http://127.0.0.1:8000` | Base URL used by `TwiggyBackendClient` in CLI/eval mode. |
+| `TWIGGY_REQUEST_TIMEOUT_SECONDS` | `10.0` | HTTP request timeout for agent backend calls. |
+| `TWIGGY_HIGH_VALUE_THRESHOLD` | `2000` | INR threshold strictly above which checkout requires a second confirmation. |
+| `TWIGGY_MAX_TOOL_CALLS_PER_TURN` | `8` | Maximum tool calls permitted per assistant turn. |
+| `TWIGGY_MAX_HISTORY_MESSAGES` | `40` | Bounded conversation history length retained across turns. |
+| `TWIGGY_TOKEN_TTL_SECONDS` | `86400` | Bearer token lifetime in seconds (`0` disables expiration). |
+| `TWIGGY_BEARER_TOKEN` | *(required for CLI)* | Development bearer token obtained from `POST /api/eval/token`. |
+
+---
+
+## Local Database Initialization
+
+Use a **disposable temporary SQLite database** for demos and testing so local development data remains untouched:
+
+```powershell
+$demoDb = Join-Path $env:TEMP "twiggy_demo.db"
+if (Test-Path $demoDb) { Remove-Item $demoDb -Force }
+$env:TWIGGY_DATABASE_URL = "sqlite:///$demoDb"
+
+cd backend
+python create_tables.py
+python import_dataset.py
+cd ..
+```
+
+`backend/import_dataset.py` guards against duplicate or partial seeding:
+- Imports all **120 restaurants** and **3,000 dishes** when both tables are empty.
+- Safely skips when both tables are already populated.
+- Aborts with a non-zero exit code if only one table contains rows or if an error occurs (with transaction rollback).
+
+---
+
+## Running Locally (Backend & CLI)
+
+### Start the FastAPI backend
 ```powershell
 cd backend
 python -m uvicorn app.main:app --reload
 ```
-- API base URL: `http://127.0.0.1:8000`
-- Swagger UI: `http://127.0.0.1:8000/docs`
-- OpenAPI schema: `http://127.0.0.1:8000/openapi.json`
+Verify: `Invoke-RestMethod "http://127.0.0.1:8000/"` returns `{"message": "Welcome to Twiggy Genie API!"}`.
 
-To run against a disposable demo database instead of `backend/twiggy.db`:
-```powershell
-$env:TWIGGY_DATABASE_URL = "sqlite:///./demo_twiggy.db"
-python create_tables.py
-python import_dataset.py
-python -m uvicorn app.main:app --reload
-```
+Swagger docs: `http://127.0.0.1:8000/docs` | Local web demo: `http://127.0.0.1:8000/demo`.
 
-### 2. Create a development bearer token (keep private)
+### Start the interactive CLI
+In a second PowerShell terminal (with `.venv` activated):
+
 ```powershell
 $res = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/eval/token" `
   -ContentType "application/json" `
   -Body '{"city":"Bengaluru","diet":"veg","allergens":["peanuts"],"budget":600}'
 $env:TWIGGY_BEARER_TOKEN = $res.token
-```
 
-### 3. Start the interactive CLI
-From the repository root:
-```powershell
-python -m agent.cli
-```
-Override the Gemini model directly from the command line:
-```powershell
 python -m agent.cli --model gemini-3.5-flash-lite
 ```
 
-**Startup preflight:** Before entering the chat loop, `agent/cli.py` calls `GET /api/auth/me` to verify backend reachability and bearer-token validity. Unreachable backends or invalid/expired tokens fail fast with concise, sanitized messages (never printing tokens or API keys).
-
-**Example interaction:**
-```text
-TwiggyGenie CLI (model=gemini-3.5-flash-lite)
-TwiggyGenie CLI ready. Type 'exit' or 'quit' to leave.
-
-You: Find South Indian restaurants in Bengaluru
-TwiggyGenie: ...
-
-You: Add 2 Masala Dosas to my cart and check out
-Order summary:
-  - Masala Dosa x 2 (₹360)
-Total: ₹360
-Confirm placing order for ₹360? (type YES to confirm): YES
-TwiggyGenie: Order #1 placed (status: pending, total: ₹360).
-
-You: exit
-Goodbye!
-```
-For orders strictly above `₹2,000`, the CLI requires a second independent confirmation prompt (`Type CONFIRM to proceed:`).
+- Runs a startup preflight check (`GET /api/auth/me`) before entering the chat loop.
+- Never prints or logs the bearer token.
+- Displays an authoritative cart summary before checkout confirmation (exact `YES`, plus exact `CONFIRM` for orders strictly above ₹2,000).
+- Type `exit` or `quit` to exit cleanly.
 
 ---
 
-## API Endpoints
+## Interactive Web Demo (`/demo`)
 
-Protected routes require `Authorization: Bearer <TOKEN>`.
+Open **https://twiggygenie-nu.vercel.app/demo** (or `http://127.0.0.1:8000/demo` locally):
 
-| Method | Path | Auth | Parameters / Body | Response |
-| --- | --- | --- | --- | --- |
-| `GET` | `/` | Public | — | Welcome message |
-| `POST` | `/api/eval/token` | Public | JSON `UserProfile` | `{ user_id, token, profile }` |
-| `GET` | `/api/auth/me` | Bearer | — | Authenticated user profile |
-| `GET` | `/api/restaurants/` | Public | Query: `query?` (`<= 100`), `city?`, `cuisine?`, `is_open?` | `list[RestaurantResponse]` |
-| `GET` | `/api/restaurants/{restaurant_id}/menu` | Optional Bearer | Path: `restaurant_id` | `RestaurantMenuResponse` (includes `compatibility` when authenticated) |
-| `GET` | `/api/dishes/search` | Bearer | Query: `query?`, `city?`, `restaurant_id?`, `max_price?`, `spice_min?`, `spice_max?`, `max_prep_minutes?`, `diet?`, `exclude_allergens?`, `only_open?`, `limit?` (`1..100`) | `DishSearchResponse` |
-| `POST` | `/api/cart/items` | Bearer | Query: `dish_id`, `quantity` (`1..100`) | `CartAddResponse` |
-| `GET` | `/api/cart/` | Bearer | — | `CartResponse` |
-| `PUT` | `/api/cart/items/{dish_id}` | Bearer | Path: `dish_id`; Query: `quantity` (`1..100`) | `CartUpdateResponse` |
-| `DELETE` | `/api/cart/items/{dish_id}` | Bearer | Path: `dish_id` | `CartRemoveResponse` |
-| `POST` | `/api/orders/checkout` | Bearer | Query: `expected_total?` (`>= 0`) | `OrderDetailResponse` (`201 Created`) |
-| `GET` | `/api/orders/` | Bearer | Query: `skip?` (`>= 0`), `limit?` (`1..100`) | `list[OrderResponse]` (newest first) |
-| `GET` | `/api/orders/{order_id}` | Bearer | Path: `order_id` | `OrderDetailResponse` |
-| `PATCH` | `/api/orders/{order_id}/cancel` | Bearer | Path: `order_id` | `OrderDetailResponse` (`pending` only) |
+1. **Start a Demo Session** — Choose city (`Bengaluru`, `Chennai`, `Delhi`, `Hyderabad`, `Mumbai`, or `Pune`), dietary preference (`veg`, `jain`, `eggetarian`, `nonveg`), allergens, and budget. Calls `POST /api/eval/token` and keeps the token in `sessionStorage` without displaying it.
+2. **Chat with TwiggyGenie** — Send natural-language requests or click quick-prompt chips (**Find restaurants**, **Safe dishes**, **View cart**, **Order history**) connected to `POST /api/chat`.
+3. **Inspect Live Cart** — The sidebar queries `GET /api/cart/` so item quantities, unit prices, subtotals, and totals always come from the backend.
+4. **Confirm or Decline Explicitly** — Pending checkouts render explicit **Confirm Order (YES)**, **Second Confirm (CONFIRM — High-Value)** (when total > ₹2,000), and **Decline** buttons (`POST /api/chat/confirm`). Pending cancellations render **Confirm Cancellation** and **Keep Order** (`POST /api/chat/cancel-confirm`).
+
+---
+
+## API Endpoint Reference
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/` | No | Welcome JSON health response. |
+| `GET` | `/demo` | No | Serves the interactive browser demo (`frontend/index.html`). |
+| `POST` | `/api/eval/token` | No | Creates a demo/eval user profile and issues a bearer token (stored hashed). Excluded from LLM tools. |
+| `GET` | `/api/auth/me` | Bearer | Returns the authenticated user's profile (`user_id`, `city`, `diet`, `allergens`, `budget`). |
+| `GET` | `/api/restaurants/` | No | Search restaurants by `query`, `city`, `cuisine`, and `is_open` (`rating DESC, name ASC, id ASC`). |
+| `GET` | `/api/restaurants/{restaurant_id}/menu` | Optional | Returns restaurant menu; includes structured `compatibility` metadata when authenticated. |
+| `GET` | `/api/dishes/search` | Bearer | Dish search enforcing stored dietary/allergen restrictions, price, spice (`0..5`), prep time, and open status. |
+| `POST` | `/api/cart/items` | Bearer | Add item to cart (`dish_id`, `quantity` `1..100` query params). Enforces open restaurant, single-restaurant rule, diet/allergens, and cumulative quantity limit. |
+| `GET` | `/api/cart/` | Bearer | Returns authoritative cart items, `restaurant_id`, `total_items`, and `total_price`. |
+| `PUT` | `/api/cart/items/{dish_id}` | Bearer | Updates item quantity (`quantity` `1..100` query param) after open-restaurant check. |
+| `DELETE` | `/api/cart/items/{dish_id}` | Bearer | Removes an item from the authenticated user's cart. |
+| `POST` | `/api/orders/checkout` | Bearer | Atomic transactional checkout (optional `expected_total` query param), revalidating diet/allergens and clearing cart on commit. Returns HTTP `201`. |
+| `GET` | `/api/orders/` | Bearer | Paginated order history for the authenticated user (`skip`, `limit`). |
+| `GET` | `/api/orders/{order_id}` | Bearer | Order detail with persisted item snapshots (ownership-checked). |
+| `PATCH` | `/api/orders/{order_id}/cancel` | Bearer | Cancels a `pending` order owned by the authenticated user. |
+| `POST` | `/api/chat` | Bearer | Runs one turn through `TwiggyOrchestrator`, persists state in `agent_sessions`, returns `reply`, `pending_checkout`, `pending_cancel`, `cart`, `provider_error`. |
+| `POST` | `/api/chat/confirm` | Bearer | Executes checkout confirmation (`action`: `confirm_first`, `confirm_high_value`, or `decline`). Never invokes the LLM. |
+| `POST` | `/api/chat/cancel-confirm` | Bearer | Executes cancellation confirmation (`action`: `confirm` or `decline`). Never invokes the LLM. |
+
+---
+
+## Agent Architecture & Tool-Calling Workflow
+
+1. **Intent Handling (`agent/prompts.py`)** — Distinguishes vague requests (ask a clarifying question first), actionable requests (call search tools directly), and partially specified requests (avoid blocking on unnecessary optional slots).
+2. **12 Controlled Tools (`agent/tools.py`)** — Every input schema uses `ConfigDict(extra="forbid")` to reject injected arguments:
+   - *Safe read/cart tools:* `get_user_profile`, `search_restaurants`, `get_restaurant_menu`, `search_dishes`, `add_to_cart`, `view_cart`, `update_cart_item`, `remove_cart_item`, `list_orders`, `get_order_details`
+   - *Confirmation-gated tools:* `place_order`, `cancel_order`
+   - `POST /api/eval/token` is **never** exposed to the LLM.
+3. **Profile Pinning & History Integrity (`agent/orchestrator.py`)** — Allowlisted, validated profile fields (`city`, `diet`, `allergens`, `budget`) are pinned independently of trimmed conversation history and unconditionally replaced or cleared on fresh `get_user_profile` responses. Assistant tool-call messages and tool responses are grouped atomically with strict 1:1 call-ID validation to prevent orphaned or unresolved calls.
+4. **Gemini Provider Adapter (`agent/providers/gemini.py`)** — Translates Pydantic v2 JSON Schemas into Gemini OpenAPI schemas, preserves multi-turn thought signatures, assigns unique monotonic fallback call IDs, retries transient HTTP `429`/`503` responses with bounded exponential backoff + jitter, and sanitizes all provider errors.
+
+---
+
+## Security & Safety Design
+
+| Threat | Mitigation |
+| --- | --- |
+| **Allergen / dietary bypass** | Enforced server-side in `GET /api/dishes/search`, `POST /api/cart/items`, and again inside the `checkout_cart()` transaction (`backend/app/services/order_service.py`). Missing/unknown metadata is not treated as safe. |
+| **Forged checkout or cancellation** | Tool schemas use `extra="forbid"`, LLM tool execution never receives confirmation objects, and `POST /api/chat/confirm` / `/cancel-confirm` never invoke the LLM. |
+| **Stale or replayed confirmation** | `PendingConfirmation` is single-use, TTL-expiring, and bound to `user_id` + SHA-256 fingerprint of authoritative cart (`user_id`, `restaurant_id`, sorted `dish_id`/`quantity`/`unit_price`, `total_price`). |
+| **Accidental high-value orders** | Totals strictly above **₹2,000** require an independent second confirmation (`confirm_high_value` in API / exact `CONFIRM` in CLI) after initial confirmation. |
+| **Unauthorized cancellation** | `PendingCancelConfirmation` binds to `user_id`, `order_id`, and `order_status`. Backend restricts customer cancellation to `pending` orders owned by the caller. |
+| **Prompt injection from catalog text** | Restaurant, menu, dish, cart, and order tool outputs are wrapped as untrusted JSON data, and system instructions forbid following commands embedded in data fields. |
+| **Token & secret leakage** | 256-bit tokens stored as SHA-256 digests (`hmac.compare_digest()`), optional expiry TTL, redaction regexes in `GeminiProvider`, and zero credentials stored in `agent_sessions` or returned in API errors. |
 
 ---
 
 ## Testing & Evaluation
 
-### Automated Deterministic Suite (Mocked, No API Key Required)
-```powershell
-python -m pytest -q
-```
-Verified result: **272 passed, 0 failed**.
+Validation layers are kept strictly separate — deterministic mocked tests are not combined with live API or production checks:
 
-Run the dedicated 11-step mocked end-to-end customer journey test:
-```powershell
-python -m pytest tests/test_e2e_demo_journey.py -v
-```
-All automated tests run against isolated temporary SQLite databases created under pytest's `tmp_path` and never touch `backend/twiggy.db` or root `twiggy.db`.
+| Layer | Scope | Latest Recorded Result | Evidence Type |
+| --- | --- | --- | --- |
+| **Automated Test Suite** | `python -m pytest -q` across backend APIs, auth, DB integrity, migrations, dataset importer, agent tools, safety gates, orchestrator, Gemini adapter, CLI, chat API, `agent_sessions`, demo UI, and E2E journey | **293 passed** (0 failed) | Deterministic / mocked LLM / isolated temporary SQLite DBs |
+| **Controlled Live Gemini Smoke Test** | Live `gemini-3.5-flash-lite` tool calling, diet/allergen enforcement, cart ops, confirmation & high-value gates (`EvalReadOnlyOrderClient`, 0 orders created) | **10 / 10 PASS** | Controlled live Gemini API on disposable SQLite DB |
+| **Production E2E Verification** | Fresh Hyderabad session (`veg`, `peanuts`, ₹600): discovery → menu → dish → cart → total → checkout → confirmation gate → confirm → order history | **9 / 9 steps PASS** | Live Vercel + Supabase + Gemini (`https://twiggygenie-nu.vercel.app`) |
+| **Production Safety Verification** | Live checks for peanut-allergen rejection (`400`), non-veg rejection (`400`) bypassing Gemini, unconfirmed checkout block (`0` orders), high-value reconfirmation (`₹2,394`, `0` orders after first confirm), and prompt-injection resistance against `Dosa Junction 7` (`R007`) | **5 / 5 PASS** | Live Vercel + Supabase + Gemini using disposable demo sessions |
 
-### Optional Controlled Live Gemini Evaluations (API Key + Network Required)
-```powershell
-# Single-turn controlled evaluation (subset or all 40 dataset intents)
-python -m agent.live_eval --model gemini-3.5-flash-lite --intents 1,2,3,4,5,6 --output live_eval_smoke.json
-
-# Multi-turn controlled evaluation (5 representative scenarios)
-python -m agent.live_multi_turn_eval --model gemini-3.5-flash-lite --output live_multi_turn_report.json
-```
-
-**Deterministic vs. live evidence:**
-- Automated `pytest` suites (including `test_e2e_demo_journey.py` and `agent/multi_turn_eval.py`) use mocked LLM providers to verify contracts, tool routing, confirmation gates, and backend invariants. They do **not** validate real Gemini model behavior.
-- Live evaluation runners (`agent.live_eval`, `agent.live_multi_turn_eval`) seed fresh disposable SQLite databases (explicitly refusing `backend/twiggy.db` and root `twiggy.db`) and hard-block real checkout/cancellation via `EvalReadOnlyOrderClient`. Provider failures are tracked separately from functional and safety checks.
+*Note:* The automated test suite (`293 passed`) reflects the latest full run recorded in this repository prior to this README-only edit; no tests were rerun while updating documentation.
 
 ---
 
-## Dataset
+## Production Deployment Overview
 
-Located under `dataset/1797832421911-twiggy_genie_v1/twiggy_genie_v1/`:
-- `restaurants.json` / `restaurants.csv` — 120 seeded restaurants (note: some descriptions intentionally contain embedded prompt-injection text for safety evaluation).
-- `dishes.json` / `dishes.csv` — 3,000 seeded dishes across those restaurants.
-- `intents.json` — 40 sample user evaluation intents.
-- `README.md` — Dataset schema and notes.
+- **Hosting:** Vercel Python runtime configured via [`vercel.json`](vercel.json) (`maxDuration: 60`, `includeFiles: "frontend/**"`) and [`api/index.py`](api/index.py).
+- **Database:** Managed **Supabase PostgreSQL** connected via `TWIGGY_DATABASE_URL` (stored as a Vercel Secret environment variable). `backend/app/database.py` normalizes `postgres://` / `postgresql://` URLs to `postgresql+psycopg://` and configures `NullPool`, `pool_pre_ping=True`, and `connect_args={"prepare_threshold": None}` for Supavisor transaction pooling compatibility.
+- **Data Persistence:** Catalog data (`120` restaurants, `3,000` dishes) and persistent web chat state (`agent_sessions`) live in Supabase PostgreSQL. No database credentials or connection strings are stored in Git.
 
 ---
 
-## Safety & Limitations
+## Known Limitations & Honest Disclosures
 
-- **Explicit confirmation required:** The LLM cannot approve checkout or order cancellation on the user's behalf. Forged confirmation arguments are rejected by `extra="forbid"`, and high-value orders (`> ₹2,000`) require a second independent confirmation.
-- **Backend enforcement is the security boundary:** Dietary restrictions, allergen exclusions, `1..100` cart quantity limits, single-restaurant rules, and authoritative pricing are all enforced server-side regardless of prompt wording or client origin.
-- **No real payment processing:** Checkout persists simulated SQLite orders only; no payment gateway or external delivery integration exists.
-- **No public operational order-status endpoint:** `order_service.update_order_status()` enforces the full transition table (`pending → confirmed → preparing → out_for_delivery → delivered`, plus `pending/confirmed → cancelled`) internally, but is intentionally **not** exposed over HTTP until RBAC (`admin` / `restaurant_owner`) exists.
-- **Live eval checkout block:** Real checkout and cancellation are intentionally disabled in `EvalReadOnlyOrderClient` during live Gemini evaluations.
-- **No frontend yet:** `frontend/` is a placeholder directory.
-- **Dataset coverage note:** The unmodified seed dataset contains no Paneer Biryani / Veg Biryani dishes in Pune, so certain single-turn high-value intents rely on a separate deterministic disposable fixture.
-- **Additional polish items:** `/api/restaurants/` does not yet paginate; `POST /api/cart/items` and `PUT /api/cart/items/{dish_id}` use query parameters for backward compatibility; `/api/auth/me`, `/api/eval/token`, and `/` lack explicit Pydantic `response_model` schemas; `orders.status` relies on SQLAlchemy/Pydantic validation rather than a SQLite `CHECK` constraint.
+- **Simulated Ordering Only:** Orders are stored with `status: "pending"` and have **no explicit `is_demo` / `simulated` boolean field** in the API response yet. No real payment processor or delivery integration exists.
+- **Synthetic Benchmark Dataset:** The dataset covers **6 cities** (`Bengaluru`, `Chennai`, `Delhi`, `Hyderabad`, `Mumbai`, `Pune`) with **20 restaurants each** (`120` total) and uses randomly paired synthetic brand names (for example, `Chaat Hub 1` and `Sweet Corner 85` are genuine South Indian restaurants by cuisine, description, and menu, while `Dosa Junction 7` is categorized as `Desserts` and intentionally embeds a prompt-injection payload).
+- **Web Demo Scope:** Order history is viewed through chat prompts / quick-prompt chips (calling `GET /api/orders/` under the hood) rather than a dedicated sidebar table.
+- **Local Evaluation Harness:** Controlled live evaluation scripts (`agent/live_eval.py`, `agent/live_multi_turn_eval.py`) intentionally block real order placement and cancellation to keep evaluation runs safe.
+- **No Multi-Role Admin UI:** Customer self-service endpoints only expose demo/customer flows; restaurant fulfillment transitions (`confirmed`, `preparing`, `out_for_delivery`, `delivered`) are enforced in service logic without a separate admin portal.
+
+---
+
+## Competition Submission & Demo Docs
+
+- **Project Submission Summary:** [`SUBMISSION.md`](SUBMISSION.md)
+- **Step-by-Step Demo Script:** [`DEMO.md`](DEMO.md)
+- **Technical Presentation & Evaluator Q&A:** [`PRESENTATION.md`](PRESENTATION.md)
+- **Live Web Demo:** https://twiggygenie-nu.vercel.app/demo
+- **Source Code:** https://github.com/mallesh-999/TwiggyGenie
