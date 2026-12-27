@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <title>TwiggyGenie</title>
+  <!-- Leaf rising from the bowl -->
+  <path fill="#15803d" d="M31 30C31 17 40 9 52 8c-1 12-9 21-21 22Z"/>
+  <!-- Small warm orange accent -->
+  <circle cx="22" cy="21" r="6" fill="#ea580c"/>
+  <!-- Minimal food bowl -->
+  <path fill="#15803d" d="M8 34h48c0 13.255-10.745 24-24 24S8 47.255 8 34Z"/>
+</svg>
