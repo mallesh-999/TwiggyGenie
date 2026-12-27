@@ -23,17 +23,28 @@ def load_json(file_path):
         return json.load(file)
 
 
-def import_data():
-    db = SessionLocal()
+def import_data(session_factory=None) -> int:
+    factory = session_factory if session_factory is not None else SessionLocal
+    db = factory()
 
     try:
+        has_restaurants = db.query(Restaurant.id).first() is not None
+        has_dishes = db.query(Dish.id).first() is not None
+
+        if has_restaurants and has_dishes:
+            print("Dataset already imported!")
+            return 0
+
+        if has_restaurants != has_dishes:
+            print(
+                "Import aborted: database is partially populated "
+                f"(restaurants_present={has_restaurants}, dishes_present={has_dishes}). "
+                "Resolve the partial state manually before importing."
+            )
+            return 1
+
         restaurants_data = load_json(RESTAURANTS_FILE)
         dishes_data = load_json(DISHES_FILE)
-
-        # Avoid duplicate imports
-        if db.query(Restaurant).first():
-            print("Dataset already imported!")
-            return
 
         restaurants = [
             Restaurant(**item)
@@ -45,10 +56,9 @@ def import_data():
 
         dishes = []
         for item in dishes_data:
-            item["allergens"] = ",".join(item["allergens"])
-
-            dish = Dish(**item)
-            dishes.append(dish)
+            record = dict(item)
+            record["allergens"] = ",".join(record["allergens"])
+            dishes.append(Dish(**record))
 
         db.add_all(dishes)
         db.commit()
@@ -56,14 +66,16 @@ def import_data():
         print(f"Restaurants imported: {len(restaurants)}")
         print(f"Dishes imported: {len(dishes)}")
         print("Dataset imported successfully!")
+        return 0
 
-    except Exception as e:
+    except Exception as exc:
         db.rollback()
-        print("Import failed:", e)
+        print(f"Import failed ({type(exc).__name__}). Transaction rolled back.")
+        return 1
 
     finally:
         db.close()
 
 
 if __name__ == "__main__":
-    import_data()
+    raise SystemExit(import_data())
